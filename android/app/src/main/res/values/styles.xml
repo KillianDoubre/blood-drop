@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#14181D</color>
+    <color name="surface">#1F252C</color>
+    <color name="accent">#E5383B</color>
+    <color name="text">#ECEFF1</color>
+    <color name="muted">#94A1AE</color>
+
+    <style name="Theme.BloodDrop" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">@color/accent</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/muted</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:navigationBarColor">@color/background</item>
+    </style>
+
+    <style name="Theme.BloodDrop.Share" parent="android:Theme.Material.Dialog.NoActionBar">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">@drawable/card</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+    </style>
+</resources>

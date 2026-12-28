@@ -1,0 +1,35 @@
+namespace blooddrop
+
+const U: str = "3f0c9f0e-6d0b-4c57-9a52-0d8a1c1b7e11"
+
+test "actions acceptées et refusées" {
+    assert parse_action("blooddrop://copy/$U") == .Some((Verb.Copy, U.clone()))
+    assert parse_action("blooddrop://open/$U/") == .Some((Verb.Open, U.clone()))
+    for bad in ["", "blooddrop://", "blooddrop://run/$U", "blooddrop://open/..", "blooddrop://open/$U/x", "http://open/$U", "blooddrop://open/$U?x"] {
+        assert parse_action(bad) is .None
+    }
+}
+
+test "le contenu reçu ne peut pas injecter de XML" {
+    let x = received_toast(Entry { id: U.clone(), sent: false, kind: .Text, content: "</text><action arguments=\"x\"/>&\u{1}", at: 0 }, false)
+    assert x.contains("&lt;/text&gt;&lt;action arguments=&quot;x&quot;/&gt;&amp; </text>")
+}
+
+test "un exécutable n'a pas de bouton Ouvrir" {
+    let exe = received_toast(Entry { id: U.clone(), sent: false, kind: .File, path: "C:\\d\\setup.exe", at: 0 }, false)
+    assert !exe.contains("//open/") && exe.contains("//folder/")
+    let pdf = received_toast(Entry { id: U.clone(), sent: false, kind: .File, path: "C:\\d\\a.pdf", at: 0 }, false)
+    assert pdf.contains("//open/") && pdf.contains(">a.pdf<")
+}
+
+test "réglages" {
+    let c = Config.parse(CONFIG_TEMPLATE)
+    assert c.poll_seconds == 5 && !c.auto_copy && c.clean_days == 0 && c.inbox == ""
+    let d = Config.parse(r#"{"poll_seconds":0,"auto_copy":true,"clean_days":30,"inbox":"D:\\R"}"#)
+    assert d.poll_seconds == 2 && d.auto_copy && d.clean_days == 30 && d.inbox == "D:\\R"
+    assert Config.parse("{cassé").poll_seconds == 5
+}
+
+test "rythme de relève" {
+    assert next_wait(5, 0) == 5 && next_wait(5, 1) == 5 && next_wait(5, 2) == 8 && next_wait(5, 9) == 60 && next_wait(300, 9) == 300
+}

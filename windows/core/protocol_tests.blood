@@ -1,0 +1,68 @@
+namespace blooddrop
+
+const ID: str = "3f0c9f0e-6d0b-4c57-9a52-0d8a1c1b7e11"
+
+test "une note survit à l'aller-retour" {
+    let n = Note { id: ID, kind: .Text, content: "é \"q\" \\ \n 🩸", source: "windows", created_at: "2026-12-28T10:15:30.000Z" }
+    assert Note.decode(n.encode()) == .Some(n)
+}
+
+test "les champs inconnus sont ignorés, les manquants refusés" {
+    assert Note.decode(r#"{"id":"a","type":"url","content":"c","source":"android","created_at":"x","futur":[1]}"#) is .Some(_)
+    assert Note.decode(r#"{"id":"a","type":"file","source":"android"}"#) is .None
+    assert Note.decode(r#"{"id":"a","type":"inconnu","content":"c","source":"android"}"#) is .None
+    assert Note.decode("pas du json") is .None
+}
+
+test "uuid v4" {
+    let id = uuid_of(Vec.filled<u8>(16, 255))
+    assert id == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    assert is_uuid(id) && is_uuid(ID)
+    assert !is_uuid("FFFFFFFF-ffff-4fff-bfff-ffffffffffff") && !is_uuid("../../x") && !is_uuid("")
+}
+
+test "liens" {
+    assert classify("  https://example.com/a?b=c#d \n") == .Url
+    assert classify("HTTP://Example.com") == .Url
+    for t in ["bonjour", "voir https://example.com", "https://a.b c", "https://", "http:///x", "javascript:alert(1)", "file:///c:/x", "https://a\nhttps://b"] {
+        assert classify(t) == .Text
+    }
+}
+
+test "horodatage et nom de note" {
+    let t = std.time.parse_rfc3339("2026-12-28T10:15:30.007Z")?
+    assert stamp_of(t) == "2026-12-28T10:15:30.007Z"
+    assert note_name(stamp_of(t), ID) == "20261228T101530Z_3f0c9f0e.json"
+}
+
+test "noms de fichiers hostiles" {
+    assert safe_name("photo.jpg") == "photo.jpg"
+    assert safe_name("été 🩸.png") == "été 🩸.png"
+    assert safe_name("..\\..\\Windows\\x.dll") == ".._.._Windows_x.dll"
+    assert safe_name("../../etc/passwd") == ".._.._etc_passwd"
+    assert safe_name("C:\\a?.txt") == "C__a_.txt"
+    assert safe_name("a.txt:flux") == "a.txt_flux"
+    assert safe_name("rapport. . ") == "rapport"
+    assert safe_name("...") == "fichier" && safe_name("") == "fichier" && safe_name("  ") == "fichier"
+    assert safe_name("nul") == "_nul" && safe_name("Com1.txt") == "_Com1.txt" && safe_name("console.log") == "console.log"
+    assert safe_name("x\u{202e}gpj.exe") == "x_gpj.exe"
+}
+
+test "nom trop long : extension gardée, UTF-8 intact" {
+    let long = ""
+    for _i in 0..150u64 { long.push("é") }
+    let name = safe_name("$long.jpeg")
+    assert name.len() <= 200 && name.ends_with(".jpeg")
+}
+
+test "numérotation" {
+    assert numbered("photo.jpg", 1) == "photo.jpg"
+    assert numbered("photo.jpg", 2) == "photo (2).jpg"
+    assert numbered("LISEZMOI", 3) == "LISEZMOI (3)"
+    assert numbered(".env", 2) == ".env (2)"
+}
+
+test "types" {
+    assert mime_of("A.JPG") == "image/jpeg" && mime_of("x") == "application/octet-stream"
+    assert is_executable("setup.EXE") && is_executable("a.pdf.lnk") && !is_executable("a.pdf")
+}

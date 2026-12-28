@@ -1,0 +1,83 @@
+namespace blooddrop
+
+test "PKCE : vecteur de la RFC 7636" {
+    assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+fn login() -> Login { Login { verifier: "v", state: "abc", redirect: "http://127.0.0.1:5000/" } }
+
+test "retour du navigateur" {
+    let l = login()
+    assert l.read("GET /?state=abc&code=4%2F0Ab_c&scope=x HTTP/1.1\r\nHost: x\r\n\r\n") == .Code("4/0Ab_c")
+    assert l.read("GET /?error=access_denied&state=abc HTTP/1.1\r\n\r\n") == .Refused
+    // Mauvais state : une autre page du navigateur tente d'injecter un code.
+    assert l.read("GET /?state=autre&code=vol HTTP/1.1\r\n\r\n") == .Other
+    assert l.read("GET /?code=vol HTTP/1.1\r\n\r\n") == .Other
+    for r in ["", "GET /favicon.ico HTTP/1.1\r\n\r\n", "POST /?state=abc&code=x HTTP/1.1\r\n\r\n", "GET"] { assert l.read(r) == .Other }
+}
+
+test "adresse de connexion" {
+    let url = login().url(ClientId { id: "id.apps", secret: "s" }, Endpoints {})
+    assert url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?client_id=id.apps&redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2F&")
+    assert url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file&") && url.contains("access_type=offline")
+    assert !url.contains("secret")
+}
+
+test "fichier client Google" {
+    assert ClientId.parse(r#"{"installed":{"client_id":"a","client_secret":"b"}}"#) is .Some(_)
+    assert ClientId.parse(r#"{"web":{"client_id":"a","client_secret":"b"}}"#) is .None
+    assert ClientId.parse("") is .None
+}
+
+test "session enregistrée puis relue" {
+    let s = Session { client_id: "c", client_secret: "\"é", refresh_token: "r", access_token: "a", expires_at: 42, folder_id: "f" }
+    let .Some(b) = Session.decode(s.encode(), Endpoints {}) else { std.test.fail_msg("illisible"); return }
+    assert b.client_secret == "\"é" && b.refresh_token == "r" && b.expires_at == 42 && b.folder_id == "f" && !b.dirty
+    assert Session.decode("{}", Endpoints {}) is .None
+}
+
+test "page de résultats" {
+    let (items, next) = parse_page(r#"{"nextPageToken":"p2","files":[
+        {"id":"F1","name":"a.jpg","size":"12","sha256Checksum":"ff","createdTime":"t","appProperties":{"id":"u","type":"file","v":"1","app":"blooddrop"}},
+        {"id":"F2","name":"sans métadonnées"},
+        {"id":"F3","name":"b","appProperties":{"type":"futur"}}]}"#)?
+    assert next == .Some("p2") && items.len() == 2
+    assert items[0].size == 12 && items[0].kind == .Some(Kind.File) && items[0].version == "1"
+    assert items[1].kind is .None && items[1].size == 0
+    let empty = parse_page(r#"{"files":[]}"#)?
+    assert empty.0.is_empty() && empty.1 is .None
+    assert (try parse_page("<html>")) is .Err(_)
+}
+
+fn failed(status: u64, body: str) -> Fault { fault_of(Response { status, body: std.bytes.of_str(body) }) }
+
+test "traduction des erreurs de Drive" {
+    assert failed(403, r#"{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}"#) == .QuotaFull
+    assert failed(403, r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#) == .Busy(0)
+    assert failed(503, "") == .Busy(0)
+    assert failed(404, "") == .Missing
+    assert failed(403, r#"{"error":{"status":"PERMISSION_DENIED"}}"#) == .Refused { status: 403, reason: "PERMISSION_DENIED" }
+    assert fault_of(Response { status: 429, head: "HTTP/1.1 429 x\r\nretry-after: 7\r\n" }) == .Busy(7)
+}
+
+test "reprise d'un envoi" {
+    assert next_offset(Response { status: 308, head: "HTTP/1.1 308\r\nRange: bytes=0-262143\r\n" }) == 262_144
+    assert next_offset(Response { status: 308, head: "HTTP/1.1 308\r\n" }) == 0
+}
+
+test "corps multipart exact" {
+    let b = multipart("B", "{}", "text/plain", "x")
+    assert std.text.from_utf8_slice(b)? == "--B\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--B\r\nContent-Type: text/plain\r\n\r\nx\r\n--B--\r\n"
+}
+
+test "les métadonnées suivent le protocole" {
+    let p = Parcel { id: "u", name: "é.txt", mime: "text/plain", kind: .File }
+    let doc = std.json.Value.parse(p.meta("DOSSIER"))?
+    let .Some(props) = doc.get_view("appProperties") else { std.test.fail_msg("appProperties"); return }
+    assert text_at(props, "app") == .Some("blooddrop") && text_at(props, "v") == .Some("1") && text_at(props, "id") == .Some("u")
+    assert text_at(props, "source") == .Some("windows") && text_at(props, "type") == .Some("file") && text_at(props, "consumed") == .Some("false")
+}
+
+test "formulaire encodé" {
+    assert form([("a", "x y&z"), ("b", "é")]) == "a=x%20y%26z&b=%C3%A9"
+}

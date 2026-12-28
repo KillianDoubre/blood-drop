@@ -1,0 +1,101 @@
+/// Réception : du drop présent sur Drive à la notification.
+namespace blooddrop
+
+/// Drops mis de côté jusqu'au prochain lancement, avec leur nombre d'échecs.
+pub struct Setbacks { counts: Map<str, u64> = Map.new() }
+
+pub fn Setbacks.gave_up(b: Setbacks, file_id: str) -> bool { (b.counts.lookup(file_id) ?? 0) >= 3 }
+
+/// Compte un échec. Rend vrai au moment d'abandonner.
+pub fn Setbacks.add(mut b: Setbacks, file_id: str, weight: u64) -> bool {
+    let n = (b.counts.lookup(file_id) ?? 0) + weight
+    let _ = b.counts.insert(file_id.clone(), n)
+    n >= 3
+}
+
+pub fn notify(xml: str) needs { Shim } { let _ = Shim.toast(APP_ID, xml) }
+
+pub fn inbox_dir(c: Config) -> str needs { Shim } fails { WinError } {
+    if !c.inbox.is_empty() { return c.inbox.clone() }
+    std.path.join(downloads_dir()?, "Blood Drop")
+}
+
+/// Relève la boîte une fois. Rend le nombre de drops reçus.
+pub fn receive_all(h: Home, c: Config, mut s: Session, mut bad: Setbacks) -> u64
+    needs { Http, Shim, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { Fault } {
+    let count: u64 = 0
+    let waiting = s.inbox(.Android)?
+    h.sync_session(mut s)
+    for f in waiting {
+        if bad.gave_up(f.file_id) { continue }
+        if f.version != VERSION {
+            let _ = bad.add(f.file_id, 3)
+            notify(plain_toast("Drop illisible", "Il vient d'une version plus récente de Blood Drop. Mettez à jour l'application du PC."))
+            continue
+        }
+        if !is_uuid(f.id) || f.kind is .None {
+            let _ = bad.add(f.file_id, 3)
+            h.log("drop ignoré : métadonnées invalides")
+            continue
+        }
+        let why = match try receive_one(h, c, mut s, f) {
+            .Ok(fresh) => {
+                if fresh { count += 1 }
+                continue
+            }
+            .Err(e) => e
+        }
+        // Panne générale : inutile d'essayer les suivants.
+        if why is .Drive(cause) && (cause is .Offline(_) || cause is .Busy(_) || cause is .SignIn) { fail cause.clone() }
+        h.log("échec de réception : ${why.say()}")
+        if bad.add(f.file_id, 1) { notify(plain_toast("Réception impossible", "${safe_name(f.name)} : ${why.say()}")) }
+    }
+    count
+}
+
+@derive(Eq, Show)
+pub enum Trouble { Drive(Fault), Disk(str), Database(str) }
+
+pub fn Trouble.say(t: Trouble) -> str {
+    match t { .Drive(f) => f.say(), .Disk(why) => "écriture impossible ($why)", .Database(why) => "historique inaccessible ($why)" }
+}
+
+/// Rend faux si le drop avait déjà été reçu.
+fn receive_one(h: Home, c: Config, mut s: Session, f: Remote) -> bool
+    needs { Http, Shim, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Trouble } {
+    try {
+        let db = h.file("history.db")
+        if recall(db, f.id)? is .Some(_) {
+            s.mark_received(f.file_id)?
+            return false
+        }
+        let entry = if f.kind == .Some(Kind.File) {
+            let path = s.fetch_file(f, inbox_dir(c)?)?
+            let _ = Shim.mark_web(path)
+            Entry { id: f.id.clone(), sent: false, kind: .File, path, at: now_s() }
+        } else {
+            let note = s.read_note(f)?
+            Entry { id: f.id.clone(), sent: false, kind: note.kind, content: note.content, at: now_s() }
+        }
+        remember(db, entry)?
+        let copied = c.auto_copy && entry.kind == .Text && Shim.clip_set(entry.content) == 0
+        notify(received_toast(entry, copied))
+        s.mark_received(f.file_id)?
+        true
+    } catch {
+        Fault.Offline { code } => fail Trouble.Drive(.Offline(code))
+        std.sys.IoError { kind, .. } => fail Trouble.Disk("$kind")
+        WinError { code } => fail Trouble.Disk("erreur Windows $code")
+        bsqlite.Error.Busy => fail Trouble.Database("occupé")
+        Fault.Busy { seconds } => fail Trouble.Drive(.Busy(seconds))
+        Fault.SignIn => fail Trouble.Drive(.SignIn)
+        Fault.QuotaFull => fail Trouble.Drive(.QuotaFull)
+        Fault.Missing => fail Trouble.Drive(.Missing)
+        Fault.Refused { status, reason } => fail Trouble.Drive(.Refused { status, reason })
+        Fault.Garbled => fail Trouble.Drive(.Garbled)
+        Fault.Corrupt => fail Trouble.Drive(.Corrupt)
+        _ => fail Trouble.Database("fichier history.db")
+    }
+}

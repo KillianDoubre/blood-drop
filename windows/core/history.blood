@@ -1,0 +1,102 @@
+/// Historique local (bsqlite). La base est ouverte le temps d'une opération : la CLI et le
+/// daemon peuvent donc s'en servir en même temps.
+namespace blooddrop
+
+/// path : chemin du fichier reçu ou envoyé. content : texte ou lien.
+@derive(Eq, Show)
+pub struct Entry { id: str, sent: bool, kind: Kind, content: str = "", path: str = "", at: i64, seen: bool = false }
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS drops(id TEXT PRIMARY KEY, sent INTEGER NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, seen INTEGER NOT NULL)"
+
+fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tries: u64 = 0
+    loop {
+        match try bsqlite.Database.open_rw(path) {
+            .Ok(db) => return db
+            .Err(e) => if !(e is .Busy) || tries >= 40 { fail e }
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+fn run(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tries: u64 = 0
+    loop {
+        match try run_once(path, sql, params) {
+            .Ok(_) => return
+            .Err(e) => if !(e is .Busy) || tries >= 40 { fail e }
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+fn run_once(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec_params(sql, params)?
+}
+
+fn select(path: str, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let rows = db.query_params(sql, params)?
+    let out: Vec<Entry> = []
+    for i in 0..rows.len() {
+        out.push(Entry {
+            id: cell(rows, i, 0)
+            sent: number(rows, i, 1) != 0
+            kind: Kind.parse(cell(rows, i, 2)) ?? .Text
+            content: cell(rows, i, 3)
+            path: cell(rows, i, 4)
+            at: number(rows, i, 5)
+            seen: number(rows, i, 6) != 0
+        })
+    }
+    out
+}
+
+fn cell(rows: bsqlite.RowSet, row: u64, col: u64) -> str { if rows.cell(row, col) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn number(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 { if rows.cell(row, col) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+const COLS: str = "SELECT id, sent, kind, content, path, at, seen FROM drops"
+
+/// Ajoute une entrée, non lue si elle est reçue. Un id déjà connu est laissé tel quel.
+pub fn remember(path: str, e: Entry) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    run(path, "INSERT OR IGNORE INTO drops VALUES(?1,?2,?3,?4,?5,?6,?2)", [
+        bsqlite.OwnedVal.text(e.id), .Int(if e.sent { 1 } else { 0 }), bsqlite.OwnedVal.text(e.kind.text()),
+        bsqlite.OwnedVal.text(e.content), bsqlite.OwnedVal.text(e.path), .Int(e.at),
+    ])?
+}
+
+pub fn recall(path: str, id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let found = select(path, "$COLS WHERE id=?1", [bsqlite.OwnedVal.text(id)])?
+    found.get_cloned(0)
+}
+
+/// Les plus récentes d'abord.
+pub fn recent(path: str, count: u64) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    select(path, "$COLS ORDER BY at DESC, rowid DESC LIMIT ?1", [.Int(count.to_i64())])?
+}
+
+/// Nombre d'éléments reçus et pas encore vus.
+pub fn unread(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let none: Vec<bsqlite.OwnedVal> = []
+    number(db.query_params("SELECT count(*) FROM drops WHERE seen=0", none)?, 0, 0).to_u64()
+}
+
+pub fn mark_seen(path: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    run(path, "UPDATE drops SET seen=1 WHERE id=?1", [bsqlite.OwnedVal.text(id)])?
+}
+
+pub fn mark_all_seen(path: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let none: Vec<bsqlite.OwnedVal> = []
+    run(path, "UPDATE drops SET seen=1 WHERE seen=0", none)?
+}

@@ -1,0 +1,185 @@
+/// Contrat partagé avec Android (docs/PROTOCOL.md). Fonctions pures, sans service.
+namespace blooddrop
+
+pub const APP: str = "blooddrop"
+pub const VERSION: str = "1"
+/// Au-delà, un texte part comme fichier .txt.
+pub const NOTE_MAX: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub enum Side { Windows, Android }
+
+pub fn Side.text(s: Side) -> str { match s { .Windows => "windows", .Android => "android" } }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Url, File }
+
+pub fn Kind.text(k: Kind) -> str { match k { .Text => "text", .Url => "url", .File => "file" } }
+
+pub fn Kind.parse(s: str) -> Option<Kind> {
+    match s { "text" => .Some(.Text), "url" => .Some(.Url), "file" => .Some(.File), _ => .None }
+}
+
+/// Un texte ou un lien, tel qu'écrit dans son fichier JSON.
+@derive(Eq, Show)
+pub struct Note { id: str, kind: Kind, content: str, source: str, created_at: str }
+
+pub fn Note.encode(n: Note) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    w.str(n.id)
+    w.key("type")
+    w.str(n.kind.text())
+    w.key("content")
+    w.str(n.content)
+    w.key("source")
+    w.str(n.source)
+    w.key("created_at")
+    w.str(n.created_at)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// .None si un champ manque ou n'a pas le bon type.
+pub fn Note.decode(bytes: [u8]) -> Option<Note> {
+    let doc = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return .None }
+    let .Some(id) = text_at(doc, "id") else { return .None }
+    let .Some(kind) = Kind.parse(text_at(doc, "type") ?? "") else { return .None }
+    let .Some(content) = text_at(doc, "content") else { return .None }
+    let .Some(source) = text_at(doc, "source") else { return .None }
+    .Some(Note { id, kind, content, source, created_at: text_at(doc, "created_at") ?? "" })
+}
+
+/// Champ texte d'un objet JSON.
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+/// UUID v4 en minuscules à partir de 16 octets aléatoires.
+pub fn uuid_of(random: [u8]) -> str requires random.len() == 16 {
+    let b = random.to_vec()
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Seule forme d'identifiant acceptée depuis le réseau ou la ligne de commande.
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = s.byte(i)
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 { c == '-' } else { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Une unique URL http(s), sans espace ni caractère de contrôle.
+pub fn is_web_url(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    let host_at: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return false }
+    if s.len() <= host_at { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= ' ' || c == 127 || c == '"' || c == '<' || c == '>' { return false }
+    }
+    let first = s.byte(host_at)
+    first != '/' && first != '?' && first != '#'
+}
+
+pub fn classify(content: str) -> Kind { if is_web_url(content.trim()) { .Url } else { .Text } }
+
+/// AAAAMMJJTHHMMSSZ_xxxxxxxx.json
+pub fn note_name(created_at: str, id: str) -> str {
+    let stamp = created_at[0..19].clone().replace("-", "").replace(":", "")
+    "${stamp}Z_${id[0..8]}.json"
+}
+
+/// RFC 3339, UTC, millisecondes.
+pub fn stamp_of(t: std.time.Timestamp) -> str {
+    let whole = std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 }
+    let ms = (t.ns % 1_000_000_000) / 1_000_000
+    let pad = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    let base = std.time.format_rfc3339(whole)
+    "${base[0..19]}.${pad}${ms}Z"
+}
+
+const RESERVED: [str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+]
+
+/// Nom de fichier sûr pour Windows à partir d'un nom venu du réseau.
+pub fn safe_name(raw: str) -> str {
+    let text = raw.clone()
+    // Marques de direction : « gpj.exe » pourrait s'afficher « exe.jpg ».
+    for mark in ["\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        text = text.replace(mark, "_")
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let bad = c < ' ' || c == 127 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
+        out.push_byte(if bad { '_' } else { c })
+    }
+    let name = std.text.from_utf8_lossy(out)
+    if name.len() > 200 {
+        let (stem, ext) = split_ext(name)
+        let keep = if ext.len() > 40 { "" } else { ext }
+        let cut = stem.floor_char_boundary(200 - keep.len())
+        name = "${stem[0..cut]}${keep}"
+    }
+    let end = name.len()
+    while end > 0 && (name.byte(end - 1) == '.' || name.byte(end - 1) == ' ') { end -= 1 }
+    name = std.text.trim_start(name[0..end])
+    if name.is_empty() { return "fichier" }
+    let dot = name.find(".") ?? name.len()
+    let root = std.text.ascii_upper_str(name[0..dot].clone()).trim()
+    for r in RESERVED { if root == r { return "_$name" } }
+    name
+}
+
+/// (« photo », « .jpg »). Un point initial ne compte pas.
+pub fn split_ext(name: str) -> (str, str) {
+    let at = std.text.rfind(name, ".") ?? 0
+    if at == 0 { return (name.clone(), "") }
+    (name[0..at].clone(), name[at..].clone())
+}
+
+/// n = 1 : nom d'origine, puis « photo (2).jpg ».
+pub fn numbered(name: str, n: u64) -> str {
+    if n <= 1 { return name.clone() }
+    let (stem, ext) = split_ext(name)
+    "$stem ($n)$ext"
+}
+
+/// Types qu'on montre dans l'Explorateur au lieu de les ouvrir.
+pub fn is_executable(name: str) -> bool {
+    let (_, ext) = split_ext(std.text.ascii_lower_str(name))
+    for e in [
+        ".exe", ".com", ".scr", ".pif", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta",
+        ".msi", ".msp", ".msix", ".appx", ".appinstaller", ".reg", ".lnk", ".url", ".cpl", ".jar", ".chm", ".iso", ".img", ".vhd",
+        ".vhdx", ".settingcontent-ms", ".library-ms", ".search-ms", ".diagcab", ".gadget", ".application", ".py", ".pyw",
+    ] { if ext == e { return true } }
+    false
+}
+
+const MIMES: [(str, str); 30] = [
+    (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".png", "image/png"), (".gif", "image/gif"), (".webp", "image/webp"),
+    (".heic", "image/heic"), (".svg", "image/svg+xml"), (".bmp", "image/bmp"), (".mp4", "video/mp4"), (".mov", "video/quicktime"),
+    (".mkv", "video/x-matroska"), (".webm", "video/webm"), (".avi", "video/x-msvideo"), (".mp3", "audio/mpeg"), (".wav", "audio/wav"),
+    (".flac", "audio/flac"), (".m4a", "audio/mp4"), (".ogg", "audio/ogg"), (".pdf", "application/pdf"), (".txt", "text/plain"),
+    (".md", "text/markdown"), (".csv", "text/csv"), (".html", "text/html"), (".json", "application/json"), (".zip", "application/zip"),
+    (".7z", "application/x-7z-compressed"), (".apk", "application/vnd.android.package-archive"),
+    (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+]
+
+pub fn mime_of(name: str) -> str {
+    let (_, ext) = split_ext(std.text.ascii_lower_str(name))
+    for m in MIMES { if ext == m.0 { return m.1.clone() } }
+    "application/octet-stream"
+}

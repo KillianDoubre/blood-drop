@@ -1,0 +1,56 @@
+/// Envoi vers le téléphone, commun à la CLI, au tray et à l'Explorateur.
+namespace blooddrop
+
+/// Envoie et enregistre dans l'historique. Rend une phrase de résultat.
+pub fn send_one(h: Home, mut s: Session, what: Clip) -> str
+    needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Fault, std.os.Errno, std.sys.IoError } {
+    let db = h.file("history.db")
+    match what {
+        .Empty => "Rien à envoyer : le presse-papiers est vide."
+        .Text(text) => {
+            if text.trim().is_empty() { return "Rien à envoyer : le texte est vide." }
+            if text.len() > NOTE_MAX {
+                let at = stamp_of(std.sys.Clock.wall())
+                let id = s.send_text_file("texte-${at[0..10]}.txt", text)?
+                remember(db, Entry { id, sent: true, kind: .File, path: "texte-${at[0..10]}.txt", at: now_s() }) ?? ()
+                return "Texte long envoyé comme fichier."
+            }
+            let note = s.send_note(text)?
+            let said = if note.kind == .Url { "Lien envoyé." } else { "Texte envoyé." }
+            // L'envoi a réussi : un historique indisponible ne doit pas le faire passer pour un échec.
+            remember(db, Entry { id: note.id, sent: true, kind: note.kind, content: note.content, at: now_s() }) ?? ()
+            said
+        }
+        .Files(paths) => {
+            let last = ""
+            for path in paths {
+                if std.sys.Fs.stat(path)?.kind != .File { fail std.sys.io(.IsDir, path) }
+                last = file_name(path)
+                let id = s.send_file(path, last)?
+                remember(db, Entry { id, sent: true, kind: .File, path: path.clone(), at: now_s() }) ?? ()
+            }
+            if paths.len() == 1 { "$last envoyé." } else { "${paths.len()} fichiers envoyés." }
+        }
+    }
+}
+
+/// Phrase d'erreur pour l'utilisateur.
+pub fn io_say(kind: std.sys.IoKind, path: str) -> str {
+    let name = file_name(path)
+    if kind is .IsDir { return "« $name » est un dossier. Compressez-le en .zip pour l'envoyer." }
+    if kind is .NotFound { return "« $name » est introuvable." }
+    "Lecture de « $name » impossible ($kind)."
+}
+
+/// Envoi depuis une interface sans console : le résultat est une notification.
+pub fn send_report(h: Home, mut s: Session, what: Clip) -> str needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let said = send_one(h, mut s, what)?
+        plain_toast(if what is .Empty { "Blood Drop" } else { "Envoyé au téléphone" }, said)
+    } catch {
+        std.os.Errno { .. } => plain_toast("Envoi impossible", "Erreur système.")
+        std.sys.IoError { kind, path } => plain_toast("Envoi impossible", io_say(kind, path))
+        f => plain_toast("Envoi impossible", f.say())
+    }
+}

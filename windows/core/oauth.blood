@@ -1,0 +1,201 @@
+/// Connexion Google pour application de bureau : PKCE et réponse sur 127.0.0.1.
+namespace blooddrop
+
+pub const SCOPE: str = "https://www.googleapis.com/auth/drive.file"
+
+/// Identifiant OAuth téléchargé depuis la console Google.
+pub struct ClientId { id: str, secret: str }
+
+pub fn ClientId.parse(json: str) -> Option<ClientId> {
+    let doc = std.json.Value.parse(json) catch { std.json.Bad { .. } => return .None }
+    let .Some(app) = doc.get_view("installed") else { return .None }
+    let .Some(id) = text_at(app, "client_id") else { return .None }
+    .Some(ClientId { id, secret: text_at(app, "client_secret") ?? "" })
+}
+
+/// Une tentative de connexion.
+pub struct Login { verifier: str, state: str, redirect: str }
+
+@derive(Copy, Eq, Show)
+pub enum LoginError { Denied, TimedOut, NoScope, NoRefresh }
+
+pub fn LoginError.say(e: LoginError) -> str {
+    match e {
+        .Denied => "La connexion a été refusée ou annulée dans le navigateur."
+        .TimedOut => "Pas de réponse du navigateur au bout de 5 minutes."
+        .NoScope => "L'accès à Google Drive n'a pas été coché. Relancez la commande et cochez la case."
+        .NoRefresh => "Google n'a pas fourni de connexion durable. Relancez la commande."
+    }
+}
+
+fn url_token(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+pub fn challenge(verifier: str) -> str { url_token(std.crypto.sha256(verifier)) }
+
+pub fn Login.new(port: u16) -> Login needs { std.sys.Random } fails { std.os.Errno } {
+    Login {
+        verifier: url_token(std.sys.Random.bytes(32)?)
+        state: url_token(std.sys.Random.bytes(24)?)
+        redirect: "http://127.0.0.1:$port/"
+    }
+}
+
+/// Page à ouvrir dans le navigateur.
+pub fn Login.url(l: Login, client: ClientId, ends: Endpoints) -> str {
+    let query = form([
+        ("client_id", client.id.clone()),
+        ("redirect_uri", l.redirect.clone()),
+        ("response_type", "code"),
+        ("scope", SCOPE),
+        ("code_challenge", challenge(l.verifier)),
+        ("code_challenge_method", "S256"),
+        ("state", l.state.clone()),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
+    ])
+    "${ends.auth}?$query"
+}
+
+@derive(Eq, Show)
+pub enum Callback { Code(str), Refused, Other }
+
+/// Lit « GET /?code=…&state=… HTTP/1.1 ». Une réponse au mauvais state est ignorée.
+pub fn Login.read(l: Login, request: str) -> Callback {
+    let first = request.lines().get_cloned(0) ?? return .Other
+    let parts = first.split(" ")
+    if parts.len() < 2 || parts[0] != "GET" || !parts[1].starts_with("/?") { return .Other }
+    let code = ""
+    let state = ""
+    let refused = false
+    let query = parts[1][2..].clone()
+    for pair in query.split("&") {
+        let at = pair.find("=") ?? continue
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut value, pair[at + 1..])
+        match pair[0..at] {
+            "code" => { code = value }
+            "state" => { state = value }
+            "error" => { refused = true }
+            _ => {}
+        }
+    }
+    if state != l.state { return .Other }
+    if refused || code.is_empty() { return .Refused }
+    .Code(code)
+}
+
+/// Écoute sur un port libre de 127.0.0.1.
+pub fn listen_local() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+    errdefer close_socket(move l)
+    std.sys.Net.set_nonblocking(l, true)?
+    l
+}
+
+pub fn close_socket(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close(move fd) ?? () }
+
+/// Attend le retour du navigateur, 5 minutes au plus.
+pub fn Login.wait(l: Login, listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { LoginError, std.sys.IoError } {
+    let end = now_s() + 300
+    while now_s() < end {
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            }
+            _ => ?
+        }
+        defer close_socket(move client)
+        let request = read_request(client) ?? ""
+        match l.read(request) {
+            .Code(code) => {
+                reply(client, "200 OK", "Connexion réussie", "Blood Drop est relié à votre Google Drive. Vous pouvez fermer cet onglet.")
+                return code
+            }
+            .Refused => {
+                reply(client, "200 OK", "Connexion annulée", "Vous pouvez fermer cet onglet et relancer « blooddrop auth ».")
+                fail LoginError.Denied
+            }
+            .Other => reply(client, "404 Not Found", "Rien ici", "")
+        }
+    }
+    fail LoginError.TimedOut
+}
+
+/// Les navigateurs ouvrent parfois une connexion sans rien envoyer : on abandonne après 2 s.
+fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < end && buf.len() < 16_384 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            }
+            _ => ?
+        }
+        if n == 0 || std.bytes.rfind(buf, b"\r\n\r\n") is .Some(_) { break }
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+fn reply(fd: std.os.Fd, status: str, title: str, text: str) needs { std.sys.Net } {
+    let page = "<!doctype html><html lang=fr><meta charset=utf-8><title>Blood Drop</title><body style='background:#14181d;color:#eee;font:18px Segoe UI,sans-serif;display:grid;place-content:center;height:100vh;margin:0;text-align:center'><h1 style='color:#e5383b;margin:0'>$title</h1><p>$text</p>"
+    let head = "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\nReferrer-Policy: no-referrer\r\n\r\n"
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    std.sys.Net.send(fd, "$head$page") ?? ()
+}
+
+/// Échange le code contre une session durable.
+pub fn Login.finish(l: Login, client: ClientId, code: str, move ends: Endpoints) -> Session needs { Http, std.sys.Clock } fails { Fault, LoginError } {
+    let body = form([
+        ("client_id", client.id.clone()),
+        ("client_secret", client.secret.clone()),
+        ("code", code.clone()),
+        ("code_verifier", l.verifier.clone()),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", l.redirect.clone()),
+    ])
+    let r = post_form(ends.token, body)?
+    let doc = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail Fault.Garbled }
+    if r.status != 200 { fail Fault.Refused { status: r.status, reason: text_at(doc, "error") ?? "" } }
+    let granted = (text_at(doc, "scope") ?? "").split(" ")
+    if !granted.contains(SCOPE) { fail LoginError.NoScope }
+    let s = Session { client_id: client.id.clone(), client_secret: client.secret.clone(), refresh_token: "", ends }
+    s.take_token(doc)?
+    if s.refresh_token.is_empty() { fail LoginError.NoRefresh }
+    s
+}
+
+/// Forme enregistrée (chiffrée par l'appelant).
+pub fn Session.encode(s: Session) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for pair in [
+        ("client_id", s.client_id.clone()), ("client_secret", s.client_secret.clone()), ("refresh_token", s.refresh_token.clone()),
+        ("access_token", s.access_token.clone()), ("folder_id", s.folder_id.clone()),
+    ] {
+        w.key(pair.0)
+        w.str(pair.1)
+    }
+    w.key("expires_at")
+    w.i64(s.expires_at)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+pub fn Session.decode(text: str, move ends: Endpoints) -> Option<Session> {
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let .Some(client_id) = text_at(doc, "client_id") else { return .None }
+    let .Some(refresh_token) = text_at(doc, "refresh_token") else { return .None }
+    .Some(Session {
+        client_id
+        client_secret: text_at(doc, "client_secret") ?? ""
+        refresh_token
+        access_token: text_at(doc, "access_token") ?? ""
+        expires_at: if doc.get_view("expires_at") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        folder_id: text_at(doc, "folder_id") ?? ""
+        ends
+    })
+}

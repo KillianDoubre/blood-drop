@@ -1,0 +1,26 @@
+namespace blooddrop
+
+test "historique : ajout, doublon, ordre" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = t.join("h.db")?
+        assert recent(db, 10)?.is_empty()
+        remember(db, Entry { id: "1", sent: false, kind: .Text, content: "été 'x'; DROP TABLE drops", at: 10 })?
+        remember(db, Entry { id: "2", sent: true, kind: .File, path: "C:\\a.jpg", at: 20 })?
+        remember(db, Entry { id: "1", sent: false, kind: .Text, content: "doublon", at: 30 })?
+        let list = recent(db, 10)?
+        assert list.len() == 2 && list[0].id == "2" && list[0].sent && list[0].path == "C:\\a.jpg"
+        let .Some(first) = recall(db, "1")? else { std.test.fail_msg("absent"); return }
+        assert first.content == "été 'x'; DROP TABLE drops" && first.at == 10
+        assert recall(db, "3")? is .None
+        // Un envoi ne compte jamais comme non lu.
+        assert unread(db)? == 1 && !first.seen && list[0].seen
+        remember(db, Entry { id: "4", sent: false, kind: .Url, content: "https://a.b", at: 40 })?
+        assert unread(db)? == 2
+        mark_seen(db, "1")?
+        assert unread(db)? == 1
+        mark_all_seen(db)?
+        assert unread(db)? == 0
+    }
+}

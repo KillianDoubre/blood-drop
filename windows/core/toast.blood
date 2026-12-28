@@ -1,0 +1,77 @@
+/// Contenu des notifications et actions de leurs boutons.
+namespace blooddrop
+
+pub const APP_ID: str = "BloodDrop.App"
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Copy, Open, Folder }
+
+fn Verb.text(v: Verb) -> str { match v { .Copy => "copy", .Open => "open", .Folder => "folder" } }
+
+/// Lit « blooddrop://copy/<uuid> ». N'importe quelle page web peut ouvrir une telle adresse :
+/// seuls un verbe connu et un identifiant bien formé passent.
+pub fn parse_action(uri: str) -> Option<(Verb, str)> {
+    let rest = std.text.strip_prefix(uri, "blooddrop://") ?? return .None
+    let parts = std.text.trim_matches(rest, "/").split("/")
+    if parts.len() != 2 || !is_uuid(parts[1]) { return .None }
+    let verb: Verb = match parts[0] { "copy" => .Copy, "open" => .Open, "folder" => .Folder, _ => return .None }
+    .Some((verb, parts[1].clone()))
+}
+
+fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c < ' ' && c != '\n' && c != '\t' { out.push_byte(' ') }
+        else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    "${s[0..cut]}…"
+}
+
+/// buttons : (libellé, verbe). Le premier verbe sert aussi au clic sur la notification.
+fn toast_xml(title: str, text: str, id: str, buttons: [(str, Verb)]) -> str {
+    let launch = if buttons.len() > 0 { " activationType=\"protocol\" launch=\"blooddrop://${buttons[0].1.text()}/$id\"" } else { "" }
+    let out = "<toast$launch><visual><binding template=\"ToastGeneric\"><text>${xml_escape(title)}</text><text>${xml_escape(shorten(text, 300))}</text></binding></visual>"
+    if buttons.len() > 0 {
+        out.push("<actions>")
+        for b in buttons { out.push("<action content=\"${b.0}\" activationType=\"protocol\" arguments=\"blooddrop://${b.1.text()}/$id\"/>") }
+        out.push("</actions>")
+    }
+    out.push("</toast>")
+    out
+}
+
+pub fn plain_toast(title: str, text: str) -> str { toast_xml(title, text, "", []) }
+
+/// Notification d'un drop reçu.
+pub fn received_toast(e: Entry, copied: bool) -> str {
+    match e.kind {
+        .Text => {
+            let title = if copied { "Texte reçu et copié" } else { "Texte reçu" }
+            toast_xml(title, e.content, e.id, [("Copier", Verb.Copy)])
+        }
+        .Url => toast_xml("Lien reçu", e.content, e.id, [("Ouvrir le lien", Verb.Open), ("Copier", Verb.Copy)])
+        .File => {
+            let name = file_name(e.path)
+            if is_executable(name) { toast_xml("Fichier reçu", name, e.id, [("Afficher dans le dossier", Verb.Folder)]) }
+            else { toast_xml("Fichier reçu", name, e.id, [("Ouvrir", Verb.Open), ("Afficher dans le dossier", Verb.Folder)]) }
+        }
+    }
+}
+
+/// Dernier élément d'un chemin Windows.
+pub fn file_name(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' || path.byte(i) == '/' { at = i + 1 } }
+    path[at..].clone()
+}

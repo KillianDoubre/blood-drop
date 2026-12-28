@@ -1,0 +1,94 @@
+/// Accès à Windows par le pont native/shim.c.
+namespace blooddrop
+
+/// Codes négatifs : -(erreur Win32).
+@target(os: "windows")
+pub extern service Shim {
+    fn http(method: [u8], url: [u8], headers: [u8], body: [u8], mut head: [u8], mut head_len: u32, mut out: [u8], mut out_len: u32) -> i32 = "bd_http";
+    fn protect(data: [u8], mut out: [u8], mut len: u32) -> i32 = "bd_protect";
+    fn unprotect(data: [u8], mut out: [u8], mut len: u32) -> i32 = "bd_unprotect";
+    fn clip_get(mut out: [u8], mut len: u32) -> i32 = "bd_clip_get";
+    fn clip_set(text: [u8]) -> i32 = "bd_clip_set";
+    fn open(target: [u8]) -> i32 = "bd_open";
+    fn reveal(path: [u8]) -> i32 = "bd_reveal";
+    fn downloads(mut out: [u8], mut len: u32) -> i32 = "bd_downloads";
+    fn mark_web(path: [u8]) -> i32 = "bd_mark_web";
+    fn single_instance() -> i32 = "bd_single_instance";
+    fn toast(app_id: [u8], xml: [u8]) -> i32 = "bd_toast";
+    fn tray_start() -> i32 = "bd_tray_start";
+    fn tray_wait(timeout_ms: u32, mut out: [u8], mut len: u32) -> i32 = "bd_tray_wait";
+    fn tray_paused() -> i32 = "bd_tray_paused";
+    fn tray_quitting() -> i32 = "bd_tray_quitting";
+    fn tray_tip(text: [u8]) -> i32 = "bd_tray_tip";
+    fn tray_badge(count: u32) -> i32 = "bd_tray_badge";
+    fn tray_stop() -> i32 = "bd_tray_stop";
+}
+
+/// Client HTTP de Windows (TLS du système, proxy du système).
+pub layer Http.WinHttp: Http needs { Shim } {
+    fn send(req: Request, bearer: str) -> Response fails { NetError } {
+        if Shim.tray_quitting() != 0 { fail NetError { code: CANCELLED } }
+        let headers = if bearer.is_empty() { req.headers.clone() } else { "Authorization: Bearer $bearer\r\n${req.headers}" }
+        let head = Vec.filled<u8>(65_536, 0)
+        let out = Vec.filled<u8>(req.max, 0)
+        let head_len: u32 = 0
+        let out_len: u32 = 0
+        let rc = Shim.http(req.method, req.url, headers, req.body, mut head, mut head_len, mut out, mut out_len)
+        if rc < 0 { fail NetError { code: 0 - rc.to_i64() } }
+        out.truncate(out_len.to_u64())
+        Response { status: rc.to_u64(), head: std.text.from_utf8_lossy(head[0..head_len.to_u64()]), body: out }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WinError { code: i64 }
+
+fn checked(rc: i32) -> i32 fails { WinError } {
+    if rc < 0 { fail WinError { code: 0 - rc.to_i64() } }
+    rc
+}
+
+/// Chiffre pour le compte Windows courant.
+pub fn protect(text: str) -> Vec<u8> needs { Shim } fails { WinError } {
+    let out = Vec.filled<u8>(text.len() + 4096, 0)
+    let n: u32 = 0
+    let _ = checked(Shim.protect(text, mut out, mut n))?
+    out.truncate(n.to_u64())
+    out
+}
+
+pub fn unprotect(data: [u8]) -> str needs { Shim } fails { WinError } {
+    let out = Vec.filled<u8>(data.len() + 16, 0)
+    let n: u32 = 0
+    let _ = checked(Shim.unprotect(data, mut out, mut n))?
+    std.text.from_utf8_lossy(out[0..n.to_u64()])
+}
+
+@derive(Eq, Show)
+pub enum Clip { Empty, Text(str), Files(Vec<str>) }
+
+pub fn read_clipboard() -> Clip needs { Shim } fails { WinError } {
+    let cap: u64 = 1_048_576
+    loop {
+        let out = Vec.filled<u8>(cap, 0)
+        let n: u32 = 0
+        let rc = Shim.clip_get(mut out, mut n)
+        // 122 : tampon trop petit, n donne la taille voulue.
+        if rc == -122 && cap < 268_435_456 {
+            cap = n.to_u64() + 1024
+            continue
+        }
+        let kind = checked(rc)?
+        let text = std.text.from_utf8_lossy(out[0..n.to_u64()])
+        if text.is_empty() || kind == 0 { return .Empty }
+        if kind == 1 { return .Text(text) }
+        return .Files(text.lines())
+    }
+}
+
+pub fn downloads_dir() -> str needs { Shim } fails { WinError } {
+    let out = Vec.filled<u8>(4096, 0)
+    let n: u32 = 0
+    let _ = checked(Shim.downloads(mut out, mut n))?
+    std.text.from_utf8_lossy(out[0..n.to_u64()])
+}

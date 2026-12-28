@@ -1,0 +1,71 @@
+package com.blooddrop.android
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import java.util.concurrent.CopyOnWriteArraySet
+
+/** WAITING : à envoyer. REMOTE : fichier du PC encore sur Drive. LOADING : en téléchargement. DONE : envoyé, ou reçu. */
+enum class State { WAITING, FAILED, REMOTE, LOADING, DONE }
+
+/**
+ * Une ligne de l'historique.
+ * path : copie à envoyer, ou adresse du fichier téléchargé. upload : adresse d'un envoi interrompu.
+ */
+data class Drop(
+    val id: String, val sent: Boolean, val kind: Kind, val state: State, val content: String = "", val name: String = "", val mime: String = "",
+    val size: Long = 0, val sha: String = "", val fileId: String = "", val path: String = "", val upload: String = "", val error: String = "",
+    val at: Long = System.currentTimeMillis(),
+)
+
+class Store(context: Context) : SQLiteOpenHelper(context, "history.db", null, 1) {
+    val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    override fun onCreate(db: SQLiteDatabase) = db.execSQL(
+        "CREATE TABLE drops(id TEXT PRIMARY KEY, sent INTEGER NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, content TEXT NOT NULL, name TEXT NOT NULL, " +
+            "mime TEXT NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, file_id TEXT NOT NULL, path TEXT NOT NULL, upload TEXT NOT NULL, error TEXT NOT NULL, at INTEGER NOT NULL)",
+    )
+
+    override fun onUpgrade(db: SQLiteDatabase, from: Int, to: Int) = Unit
+
+    /** Faux si l'id est déjà connu. */
+    fun add(d: Drop): Boolean {
+        val v = ContentValues().apply {
+            put("id", d.id); put("sent", if (d.sent) 1 else 0); put("kind", d.kind.wire); put("state", d.state.name); put("content", d.content)
+            put("name", d.name); put("mime", d.mime); put("size", d.size); put("sha", d.sha); put("file_id", d.fileId); put("path", d.path)
+            put("upload", d.upload); put("error", d.error); put("at", d.at)
+        }
+        val fresh = writableDatabase.insertWithOnConflict("drops", null, v, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        if (fresh) changed()
+        return fresh
+    }
+
+    fun update(id: String, state: State, error: String = "", path: String? = null) {
+        val v = ContentValues().apply { put("state", state.name); put("error", error); path?.let { put("path", it) } }
+        writableDatabase.update("drops", v, "id=?", arrayOf(id))
+        changed()
+    }
+
+    fun setUpload(id: String, address: String) {
+        writableDatabase.update("drops", ContentValues().apply { put("upload", address) }, "id=?", arrayOf(id))
+    }
+
+    fun has(id: String) = get(id) != null
+    fun get(id: String) = query("WHERE id=?", id).firstOrNull()
+    fun recent() = query("ORDER BY at DESC, rowid DESC LIMIT 200")
+
+    private fun query(tail: String, vararg args: String): List<Drop> =
+        // content est borné : une ligne trop grande ferait échouer le curseur (2 Mo).
+        readableDatabase.rawQuery("SELECT id,sent,kind,state,content,name,mime,size,sha,file_id,path,upload,error,at FROM drops $tail", args).use { c ->
+            generateSequence { if (c.moveToNext()) row(c) else null }.toList()
+        }
+
+    private fun row(c: Cursor) = Drop(
+        c.getString(0), c.getInt(1) == 1, Kind.of(c.getString(2))!!, State.valueOf(c.getString(3)), c.getString(4), c.getString(5), c.getString(6),
+        c.getLong(7), c.getString(8), c.getString(9), c.getString(10), c.getString(11), c.getString(12), c.getLong(13),
+    )
+
+    private fun changed() = listeners.forEach { it() }
+}

@@ -1,0 +1,276 @@
+/// Ligne de commande de Blood Drop.
+namespace blooddrop
+
+pub fn usage() -> str {
+    """
+    Blood Drop 0.1.0
+
+      blooddrop auth [client.json]            relier Google Drive
+      blooddrop logout                        oublier la connexion sur ce PC
+      blooddrop send <fichier | texte | url>  envoyer au téléphone
+      blooddrop send --clipboard              envoyer le presse-papiers
+      blooddrop send --text <texte>           envoyer un texte tel quel
+      blooddrop daemon                        recevoir en tâche de fond
+      blooddrop receive                       relever une seule fois
+      blooddrop history                       derniers éléments
+      blooddrop test-toast                    vérifier les notifications
+      blooddrop clean <jours>                 mettre les vieux drops à la corbeille Drive
+
+    Avec « send --notify », le résultat s'affiche en notification.
+
+    """
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Auth(str)
+    Logout
+    Send { what: Clip, clipboard: bool, notify: bool }
+    Daemon
+    Receive
+    History
+    Clean(u64)
+    Handle(str)
+    TestToast
+    Help
+    Bad(str)
+}
+
+/// Les textes et chemins de « send » sont rendus bruts dans Files : seul le disque permet de trancher.
+pub fn Command.parse(args: Vec<str>) -> Command {
+    let name = args.get_cloned(0) ?? return .Help
+    let second = args.get_cloned(1) ?? ""
+    match name {
+        "auth" => .Auth(second)
+        "logout" => .Logout
+        "send" => parse_send(args)
+        "daemon" => .Daemon
+        "receive" => .Receive
+        "history" => .History
+        "clean" => .Clean(std.num.parse_u64(second) ?? return .Bad("Indiquez un nombre de jours, par exemple : blooddrop clean 30"))
+        "test-toast" => .TestToast
+        "handle" => .Handle(second)
+        "help" | "--help" | "-h" => .Help
+        _ => .Bad("Commande inconnue : $name")
+    }
+}
+
+fn parse_send(args: Vec<str>) -> Command {
+    let clipboard = false
+    let notify = false
+    let items: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--clipboard" => { clipboard = true }
+            "--notify" => { notify = true }
+            "--text" => {
+                let rest = std.text.join(args.slice(i, args.len()), " ")
+                if rest.is_empty() { return .Bad("Indiquez le texte à envoyer.") }
+                return .Send { what: .Text(rest), clipboard: false, notify }
+            }
+            _ => items.push(a)
+        }
+    }
+    if clipboard == !items.is_empty() { return .Bad("Indiquez un fichier, un texte, une URL ou --clipboard.") }
+    .Send { what: if clipboard { .Empty } else { .Files(items) }, clipboard, notify }
+}
+
+/// Un argument qui ressemble à un chemin ne doit pas partir comme texte quand le fichier manque.
+pub fn looks_like_path(s: str) -> bool {
+    if s.contains("\n") { return false }
+    s.contains("\\") || (s.len() > 2 && s.byte(1) == ':' && s.byte(2) == '/')
+}
+
+/// Sépare fichiers et textes. Plusieurs mots sans fichier forment un seul texte.
+fn resolve(items: Vec<str>) -> Clip needs { std.sys.Fs } {
+    let files: u64 = 0
+    for item in items { if looks_like_path(item) || (std.sys.Fs.exists(item) ?? false) { files += 1 } }
+    if files == 0 { .Text(std.text.join(items, " ")) } else { .Files(items.clone()) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn read_client(h: Home, given: str) -> Option<ClientId> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Shim } {
+    let exe = std.sys.Process.self_path() ?? "."
+    let beside = std.path.join(std.path.parent(exe) ?? ".", "oauth_client.json")
+    let places: Vec<str> = if given.is_empty() { [beside, h.file("oauth_client.json"), "secrets/oauth_client.json"] } else { [given.clone()] }
+    for path in places {
+        let text = std.sys.Fs.read_text(path) ?? continue
+        if ClientId.parse(text) is .Some(c) { return .Some(c.clone()) }
+    }
+    // Reconnexion : l'identifiant est déjà dans la session chiffrée.
+    if given.is_empty() && h.load_session() is .Some(s) { return .Some(ClientId { id: s.client_id.clone(), secret: s.client_secret.clone() }) }
+    .None
+}
+
+fn auth(h: Home, given: str) -> u8
+    needs { Http, Shim, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let .Some(client) = read_client(h, given) else {
+        say("Identifiant OAuth introuvable ou invalide.\nUsage : blooddrop auth chemin\\vers\\oauth_client.json\nVoir docs/GOOGLE_DRIVE_SETUP.md, étape 2.")
+        return 1
+    }
+    try {
+        let listener = listen_local()?
+        defer close_socket(move listener)
+        let login = Login.new(std.sys.Net.local_port(listener)?)?
+        let ends = endpoints()
+        let url = login.url(client, ends)
+        say("Ouverture du navigateur. S'il ne s'ouvre pas, copiez cette adresse :\n\n$url\n")
+        if ends.auth.starts_with("https://") { let _ = Shim.open(url) }
+        let code = login.wait(listener)?
+        let s = login.finish(client, code, move ends)?
+        // Créé d'avance : deux premiers envois simultanés feraient sinon deux dossiers.
+        ensure_folder(mut s) ?? ()
+        h.save_session(mut s)?
+        // La copie en clair déposée par l'installateur ne sert plus.
+        std.sys.Fs.remove(h.file("oauth_client.json")) ?? ()
+        say("Connexion réussie. Elle est enregistrée, chiffrée, sur ce PC.")
+        0
+    } catch {
+        LoginError.Denied => { say(LoginError.Denied.say()); 1 }
+        LoginError.TimedOut => { say(LoginError.TimedOut.say()); 1 }
+        LoginError.NoScope => { say(LoginError.NoScope.say()); 1 }
+        LoginError.NoRefresh => { say(LoginError.NoRefresh.say()); 1 }
+        std.sys.IoError { kind, .. } => { say("Connexion impossible ($kind)."); 1 }
+        std.os.Errno { .. } => { say("Connexion impossible (erreur système)."); 1 }
+        WinError { code } => { say("Enregistrement impossible (erreur Windows $code)."); 1 }
+        f => { say(f.say()); 1 }
+    }
+}
+
+fn send(h: Home, what: Clip, clipboard: bool, quiet: bool) -> u8
+    needs { Http, Shim, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(s) = h.load_session() else {
+        let text = "Lancez d'abord : blooddrop auth"
+        if quiet { notify(plain_toast("Blood Drop n'est pas connecté", text)) } else { say(text) }
+        return 1
+    }
+    let parcel = if clipboard { read_clipboard() ?? .Empty } else if what is .Files(items) { resolve(items) } else { what.clone() }
+    if quiet {
+        notify(send_report(h, mut s, parcel))
+        h.sync_session(mut s)
+        // Laisse à Windows le temps de prendre la notification.
+        std.sys.Clock.sleep(std.time.millis(400))
+        return 0
+    }
+    let code: u8 = try {
+        say(send_one(h, mut s, parcel)?)
+        if parcel is .Empty { 1 } else { 0 }
+    } catch {
+        std.sys.IoError { kind, path } => { say(io_say(kind, path)); 1 }
+        std.os.Errno { .. } => { say("Erreur système."); 1 }
+        f => { say(f.say()); 1 }
+    }
+    h.sync_session(mut s)
+    code
+}
+
+fn receive_once(h: Home) -> u8
+    needs { Http, Shim, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(s) = h.load_session() else {
+        say("Lancez d'abord : blooddrop auth")
+        return 1
+    }
+    let bad = Setbacks {}
+    let code: u8 = try {
+        let n = receive_all(h, h.config(), mut s, mut bad)?
+        say("Reçu : $n")
+        if bad.counts.len() > 0 { 1 } else { 0 }
+    } catch { f => { say(f.say()); 1 } }
+    h.sync_session(mut s)
+    code
+}
+
+fn clean(h: Home, days: u64) -> u8 needs { Http, Shim, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(s) = h.load_session() else {
+        say("Lancez d'abord : blooddrop auth")
+        return 1
+    }
+    let code: u8 = try {
+        let n = s.clean(days)?
+        say("$n élément(s) mis à la corbeille Google Drive.")
+        0
+    } catch { f => { say(f.say()); 1 } }
+    h.sync_session(mut s)
+    code
+}
+
+fn history(h: Home) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let list = recent(h.file("history.db"), 20) catch { _ => {
+        say("Historique illisible.")
+        return 1
+    } }
+    if list.is_empty() { say("Aucun élément pour l'instant.") }
+    for e in list {
+        let when = stamp_of(std.time.Timestamp { ns: e.at * 1_000_000_000 })
+        let way = if e.sent { "envoyé" } else { "reçu  " }
+        let what = if e.kind == .File { e.path.clone() } else { e.content.replace("\n", " ") }
+        let cut = what.floor_char_boundary(std.num.min(what.len(), 90))
+        let mark = if e.seen { " " } else { "•" }
+        say("$mark ${when[0..10]} ${when[11..16]} UTC  $way  ${what[0..cut]}")
+    }
+    0
+}
+
+/// Action d'un bouton de notification.
+fn handle(h: Home, uri: str) -> u8 needs { Shim, std.sys.Fs, std.sys.Clock } {
+    let .Some((verb, id)) = parse_action(uri) else { return 2 }
+    let found = recall(h.file("history.db"), id) ?? .None
+    let .Some(e) = found else { return 1 }
+    // Seuls les éléments reçus ont des boutons.
+    if e.sent { return 1 }
+    let rc: i32 = match verb {
+        .Copy => if e.kind == .File { -1 } else { Shim.clip_set(e.content) }
+        .Folder => if e.kind == .File { Shim.reveal(e.path) } else { -1 }
+        .Open => match e.kind {
+            .Text => -1
+            .Url => if is_web_url(e.content) { Shim.open(e.content) } else { -1 }
+            .File => if is_executable(e.path) { Shim.reveal(e.path) } else { Shim.open(e.path) }
+        }
+    }
+    if rc < 0 && e.kind == .File { notify(plain_toast("Fichier introuvable", "Il a été déplacé ou supprimé.")) }
+    if rc >= 0 { mark_seen(h.file("history.db"), id) ?? () }
+    if rc < 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Shim, Http.WinHttp } {
+        let h = Home.open() catch { std.sys.IoError { path, .. } => {
+            say("Dossier de données inaccessible : $path")
+            return 1
+        } }
+        match Command.parse(std.os.args()) {
+            .Help => { say(usage()); 0 }
+            .Bad(why) => { say("$why\n\n${usage()}"); 2 }
+            .Auth(path) => auth(h, path)
+            .Logout => {
+                std.sys.Fs.remove(h.file("session.dpapi")) ?? ()
+                say("Connexion oubliée sur ce PC. Pour la révoquer aussi chez Google : https://myaccount.google.com/connections")
+                0
+            }
+            .Send { what, clipboard, notify } => send(h, what, clipboard, notify)
+            .Receive => receive_once(h)
+            .History => history(h)
+            .Clean(days) => clean(h, days)
+            .Handle(uri) => handle(h, uri)
+            .TestToast => {
+                let rc = Shim.toast(APP_ID, plain_toast("Blood Drop", "Les notifications fonctionnent."))
+                std.sys.Clock.sleep(std.time.millis(400))
+                say(if rc == 0 { "Notification envoyée à Windows. Si rien n'apparaît, vérifiez Paramètres > Système > Notifications." } else { "Windows a refusé la notification (code $rc)." })
+                if rc == 0 { 0 } else { 1 }
+            }
+            .Daemon => {
+                say("Blood Drop surveille Google Drive. Icône dans la zone de notification.")
+                let first = run_daemon(h) catch { WinError { code } => {
+                    say("Démarrage impossible (erreur Windows $code).")
+                    return 1
+                } }
+                if !first { say("Blood Drop tourne déjà.") }
+                0
+            }
+        }
+    }
+}

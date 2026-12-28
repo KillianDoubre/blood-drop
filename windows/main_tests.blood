@@ -1,0 +1,18 @@
+namespace blooddrop
+
+test "commandes" {
+    assert Command.parse([]) == .Help
+    assert Command.parse(["auth"]) == .Auth("")
+    assert Command.parse(["send", "--clipboard"]) == .Send { what: .Empty, clipboard: true, notify: false }
+    assert Command.parse(["send", "--notify", "C:\\a b.txt"]) == .Send { what: .Files(["C:\\a b.txt"]), clipboard: false, notify: true }
+    assert Command.parse(["send", "--text", "--clipboard", "x"]) == .Send { what: .Text("--clipboard x"), clipboard: false, notify: false }
+    assert Command.parse(["send"]) is .Bad(_)
+    assert Command.parse(["send", "--clipboard", "x"]) is .Bad(_)
+    assert Command.parse(["clean", "beaucoup"]) is .Bad(_)
+    assert Command.parse(["SEND"]) is .Bad(_)
+}
+
+test "chemins et textes" {
+    assert looks_like_path("C:\\x.txt") && looks_like_path("D:/x") && looks_like_path("..\\x")
+    assert !looks_like_path("https://a.b/c") && !looks_like_path("bonjour") && !looks_like_path("a\n\\b")
+}

@@ -1,0 +1,30 @@
+# Secrets : ne jamais versionner
+**/secrets/
+client_secret*.json
+oauth_client*.json
+*.dpapi
+*.jks
+*.keystore
+keystore.properties
+
+# Données locales
+*.db
+*.db-wal
+*.db-shm
+*.part
+
+# Windows / Blood
+/windows/dist/
+/windows/target/
+*.exe
+*.pdb
+*.obj
+
+# Android
+.gradle/
+.kotlin/
+/android/**/build/
+/android/local.properties
+/android/.idea/
+*.apk
+*.aab

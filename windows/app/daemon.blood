@@ -1,0 +1,131 @@
+/// Surveillance en tâche de fond et icône de la zone de notification.
+namespace blooddrop
+
+const CMD_CLIPBOARD: i32 = 1
+const CMD_FILES: i32 = 2
+const CMD_FOLDER: i32 = 3
+const CMD_PAUSE: i32 = 4
+const CMD_QUIT: i32 = 5
+/// Le menu de l'icône vient d'être ouvert.
+const CMD_SEEN: i32 = 6
+
+@derive(Copy, Eq, Show)
+pub enum Health { Good, Offline, SignedOut }
+
+/// Attente avant la prochaine relève, en secondes.
+pub fn next_wait(base: u64, failures: u64) -> u64 {
+    if failures == 0 { return base }
+    std.num.max(base, std.num.min(1u64 << std.num.min(failures + 1, 6), 60))
+}
+
+/// Tourne jusqu'à « Quitter ». Rend faux si un autre daemon tourne déjà.
+pub fn run_daemon(h: Home) -> bool
+    needs { Http, Shim, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { WinError } {
+    if checked(Shim.single_instance())? == 0 { return false }
+    let _ = checked(Shim.tray_start())?
+    let session = h.load_session()
+    let bad = Setbacks {}
+    let db = h.file("history.db")
+    let shown: u64 = 0
+    let health = Health.Good
+    let failures: u64 = 0
+    let due = now_s()
+    let clean_due = now_s() + 60
+    h.log("démarrage")
+    while Shim.tray_quitting() == 0 {
+        let c = h.config()
+        let count = unread(db) ?? shown
+        if count != shown {
+            shown = count
+            let _ = Shim.tray_badge(std.num.min(count, 99).to_u32())
+            tip(if Shim.tray_paused() != 0 { .None } else { .Some(health) }, shown)
+        }
+        let wait_ms = std.num.clamp((due - now_s()) * 1000, 0, 60_000).to_u32()
+        let text = Vec.filled<u8>(65_536, 0)
+        let n: u32 = 0
+        let cmd = Shim.tray_wait(wait_ms, mut text, mut n)
+        if cmd == CMD_QUIT { break }
+        if cmd == CMD_SEEN {
+            mark_all_seen(db) ?? ()
+            continue
+        }
+        if cmd == CMD_PAUSE {
+            tip(if Shim.tray_paused() != 0 { .None } else { .Some(health) }, shown)
+            due = now_s()
+            continue
+        }
+        if cmd == CMD_FOLDER {
+            open_inbox(c) ?? ()
+            continue
+        }
+        if session is .None { session = h.load_session() }
+        if cmd == CMD_CLIPBOARD || cmd == CMD_FILES {
+            if session is .None {
+                notify(plain_toast("Blood Drop n'est pas connecté", "Lancez « blooddrop auth » dans un terminal."))
+                continue
+            }
+            let what = if cmd == CMD_FILES { Clip.Files([std.text.from_utf8_lossy(text[0..n.to_u64()])]) } else { read_clipboard() ?? .Empty }
+            let s = std.mem.replace(mut session, .None) ?? continue
+            notify(send_report(h, mut s, what))
+            h.sync_session(mut s)
+            session = .Some(s)
+            continue
+        }
+        if now_s() < due { continue }
+        if Shim.tray_paused() != 0 {
+            due = now_s() + 60
+            continue
+        }
+        let now_health = Health.SignedOut
+        if session is .Some(_) {
+            let s = std.mem.replace(mut session, .None) ?? continue
+            now_health = try {
+                let _ = receive_all(h, c, mut s, mut bad)?
+                Health.Good
+            } catch {
+                Fault.SignIn => Health.SignedOut
+                f => {
+                    h.log("relève impossible : ${f.say()}")
+                    Health.Offline
+                }
+            }
+            if now_health == .Good && c.clean_days > 0 && now_s() >= clean_due {
+                let removed = s.clean(c.clean_days) ?? 0
+                if removed > 0 { h.log("nettoyage Drive : $removed") }
+                clean_due = now_s() + 86_400
+            }
+            h.sync_session(mut s)
+            // Après « blooddrop auth », la nouvelle session est relue sur le disque.
+            session = if now_health == .SignedOut { .None } else { .Some(s) }
+        }
+        failures = if now_health == .Good { 0 } else { failures + 1 }
+        if now_health != health {
+            health = now_health
+            h.log("état : $health")
+            tip(.Some(health), shown)
+            if health == .SignedOut { notify(plain_toast("Connexion Google requise", "Lancez « blooddrop auth » dans un terminal.")) }
+        }
+        due = now_s() + next_wait(c.poll_seconds, failures).to_i64()
+    }
+    h.log("arrêt")
+    let _ = Shim.tray_stop()
+    true
+}
+
+/// .None : en pause.
+fn tip(health: Option<Health>, count: u64) needs { Shim } {
+    let text = match health {
+        .None => "Blood Drop : en pause"
+        .Some(Health.Good) => "Blood Drop"
+        .Some(Health.Offline) => "Blood Drop : hors ligne"
+        .Some(Health.SignedOut) => "Blood Drop : connexion requise"
+    }
+    let _ = Shim.tray_tip(if count == 0 { text } else if count == 1 { "$text\n1 non lu" } else { "$text\n$count non lus" })
+}
+
+pub fn open_inbox(c: Config) needs { Shim, std.sys.Fs } fails { WinError, std.sys.IoError } {
+    let dir = inbox_dir(c)?
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = checked(Shim.open(dir))?
+}

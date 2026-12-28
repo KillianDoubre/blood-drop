@@ -1,0 +1,504 @@
+/// Client Google Drive : jeton, envoi, liste, téléchargement.
+namespace blooddrop
+
+pub struct Endpoints {
+    api: str = "https://www.googleapis.com"
+    token: str = "https://oauth2.googleapis.com/token"
+    auth: str = "https://accounts.google.com/o/oauth2/v2/auth"
+}
+
+/// Tout ce qui est gardé chiffré entre deux lancements.
+pub struct Session {
+    client_id: str
+    client_secret: str
+    refresh_token: str
+    access_token: str = ""
+    expires_at: i64 = 0
+    folder_id: str = ""
+    ends: Endpoints = Endpoints {}
+    /// Vrai si l'appelant doit réenregistrer la session.
+    dirty: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Fault {
+    /// Réseau absent ou coupé.
+    Offline { code: i64 }
+    /// Google demande d'attendre.
+    Busy { seconds: u64 }
+    /// Autorisation expirée ou révoquée.
+    SignIn
+    QuotaFull
+    Missing
+    Refused { status: u64, reason: str }
+    /// Réponse incompréhensible.
+    Garbled
+    /// Contenu téléchargé différent de l'original.
+    Corrupt
+}
+
+pub fn Fault.say(f: Fault) -> str {
+    match f {
+        .Offline(code) => "Google Drive est injoignable (erreur réseau $code)."
+        .Busy { .. } => "Google Drive est momentanément saturé. Réessayez dans une minute."
+        .SignIn => "Connexion Google expirée. Lancez : blooddrop auth"
+        .QuotaFull => "Votre espace Google Drive est plein."
+        .Missing => "Ce fichier n'existe plus sur Google Drive."
+        .Refused { status, reason } => "Google Drive a refusé la demande ($status $reason)."
+        .Garbled => "Réponse inattendue de Google Drive."
+        .Corrupt => "Le fichier reçu est abîmé."
+    }
+}
+
+pub const CANCELLED: i64 = 1223
+const RETRIES: u64 = 4
+const CHUNK: u64 = 8_388_608
+/// Jusqu'ici, une seule requête suffit à envoyer le fichier.
+const SMALL: u64 = 5_242_880
+const JSON_TYPE: str = "Content-Type: application/json; charset=UTF-8\r\n"
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } { uuid_of(std.sys.Random.bytes(16)?) }
+
+// ------------------------------------------------------------ Requêtes
+
+/// Obtient un nouveau jeton d'accès.
+pub fn Session.refresh(mut s: Session) needs { Http, std.sys.Clock } fails { Fault } {
+    let body = form([
+        ("client_id", s.client_id.clone()),
+        ("client_secret", s.client_secret.clone()),
+        ("refresh_token", s.refresh_token.clone()),
+        ("grant_type", "refresh_token"),
+    ])
+    let r = post_form(s.ends.token, body)?
+    let doc = json_of(r)?
+    if r.status != 200 {
+        let why = text_at(doc, "error") ?? ""
+        if why == "invalid_grant" || why == "invalid_client" || why == "unauthorized_client" { fail .SignIn }
+        if r.status >= 500 || r.status == 429 { fail .Busy(5) }
+        fail .Refused { status: r.status, reason: why }
+    }
+    s.take_token(doc)?
+}
+
+/// Range le jeton d'accès (et le jeton de rafraîchissement s'il est donné).
+pub fn Session.take_token(mut s: Session, doc: std.json.Value) needs { std.sys.Clock } fails { Fault } {
+    let .Some(token) = text_at(doc, "access_token") else { fail .Garbled }
+    let life: i64 = if doc.get_view("expires_in") is .Some(v) { v.as_i64() ?? 3600 } else { 3600 }
+    s.access_token = token
+    s.expires_at = now_s() + life
+    if text_at(doc, "refresh_token") is .Some(r) { s.refresh_token = r.clone() }
+    s.dirty = true
+}
+
+pub fn post_form(url: str, move body: str) -> Response needs { Http } fails { Fault } {
+    let req = Request { method: "POST", url: url.clone(), headers: "Content-Type: application/x-www-form-urlencoded\r\n", body: std.bytes.of_str(body) }
+    Http.send(req, "") catch { NetError { code } => fail Fault.Offline { code } }
+}
+
+fn json_of(r: Response) -> std.json.Value fails { Fault } {
+    std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => fail Fault.Garbled }
+}
+
+/// « rateLimitExceeded », « storageQuotaExceeded »… ou chaîne vide.
+pub fn reason_of(body: [u8]) -> str {
+    let doc = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => return "" }
+    let .Some(error) = doc.get_view("error") else { return "" }
+    if error.get_view("errors") is .Some(list) && list.at_view(0) is .Some(first) { return text_at(first, "reason") ?? "" }
+    text_at(error, "status") ?? ""
+}
+
+/// Traduit une réponse d'échec.
+pub fn fault_of(r: Response) -> Fault {
+    let reason = reason_of(r.body)
+    if r.status == 404 { return .Missing }
+    if r.status == 401 { return .SignIn }
+    if reason == "storageQuotaExceeded" { return .QuotaFull }
+    let slow = r.status == 429 || r.status >= 500 || reason == "rateLimitExceeded" || reason == "userRateLimitExceeded"
+    if slow {
+        let asked = std.num.parse_u64(r.header("Retry-After") ?? "") ?? 0
+        return .Busy(std.num.min(asked, 64))
+    }
+    .Refused { status: r.status, reason }
+}
+
+/// Une tentative. Rafraîchit le jeton si besoin. Rend les réponses 2xx.
+fn attempt(mut s: Session, req: Request) -> Response needs { Http, std.sys.Clock } fails { Fault } {
+    if s.access_token.is_empty() || now_s() > s.expires_at - 60 { s.refresh()? }
+    let r = Http.send(req, s.access_token) catch { NetError { code } => fail Fault.Offline { code } }
+    if r.status == 401 {
+        s.refresh()?
+        r = Http.send(req, s.access_token) catch { NetError { code } => fail Fault.Offline { code } }
+    }
+    if r.status < 200 || r.status > 299 { fail fault_of(r) }
+    r
+}
+
+/// Rend faux s'il ne sert à rien de réessayer. Sinon attend 1, 2, 4… secondes.
+fn wait_before_retry(f: Fault, tries: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    let asked: u64 = match f {
+        .Offline(code) if code != CANCELLED => 0
+        .Busy(seconds) => seconds
+        _ => return false
+    }
+    if tries >= RETRIES { return false }
+    let jitter = (std.sys.Random.bytes(1) ?? [128])[0].to_i64() * 4
+    let ms = std.num.max(asked, 1u64 << tries).to_i64() * 1000 + jitter
+    std.sys.Clock.sleep(std.time.millis(ms))
+    true
+}
+
+/// Requête sans danger si elle est répétée.
+fn call(mut s: Session, req: Request) -> Response needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let tries: u64 = 0
+    loop {
+        match try attempt(mut s, req) {
+            .Ok(r) => return r
+            .Err(f) => if !wait_before_retry(f, tries) { fail f }
+        }
+        tries += 1
+    }
+}
+
+// --------------------------------------------------------------- Liste
+
+/// Un drop présent sur Drive.
+@derive(Eq, Show)
+pub struct Remote { file_id: str, name: str, size: u64, sha256: str, created: str, id: str, kind: Option<Kind>, version: str }
+
+/// Requête de recherche des drops non reçus.
+pub fn inbox_query(from: Side) -> str {
+    let side = from.text()
+    "trashed=false and appProperties has { key='app' and value='$APP' } and appProperties has { key='source' and value='$side' } and appProperties has { key='consumed' and value='false' }"
+}
+
+/// Une page de résultats et le jeton de la suivante.
+pub fn parse_page(body: [u8]) -> (Vec<Remote>, Option<str>) fails { Fault } {
+    let doc = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail Fault.Garbled }
+    let .Some(files) = doc.get_view("files") else { fail .Garbled }
+    let out: Vec<Remote> = []
+    for i in 0..files.len() {
+        let .Some(f) = files.at_view(i) else { break }
+        let .Some(file_id) = text_at(f, "id") else { continue }
+        let .Some(props) = f.get_view("appProperties") else { continue }
+        out.push(Remote {
+            file_id,
+            name: text_at(f, "name") ?? "",
+            size: std.num.parse_u64(text_at(f, "size") ?? "") ?? 0,
+            sha256: text_at(f, "sha256Checksum") ?? "",
+            created: text_at(f, "createdTime") ?? "",
+            id: text_at(props, "id") ?? "",
+            kind: Kind.parse(text_at(props, "type") ?? ""),
+            version: text_at(props, "v") ?? "",
+        })
+    }
+    (out, text_at(doc, "nextPageToken"))
+}
+
+fn search(mut s: Session, q: str) -> Vec<Remote> needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let all: Vec<Remote> = []
+    let page = ""
+    loop {
+        let args: Vec<(str, str)> = [
+            ("q", q.clone()),
+            ("orderBy", "createdTime"),
+            ("pageSize", "100"),
+            ("fields", "nextPageToken,files(id,name,mimeType,size,createdTime,sha256Checksum,appProperties)"),
+        ]
+        if !page.is_empty() { args.push(("pageToken", page.clone())) }
+        let r = call(mut s, Request { method: "GET", url: "${s.ends.api}/drive/v3/files?${form(args)}" })?
+        let (items, next) = parse_page(r.body)?
+        all.append_move(move items)
+        let .Some(token) = next else { return all }
+        page = token
+    }
+}
+
+pub fn Session.inbox(mut s: Session, from: Side) -> Vec<Remote> needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    search(mut s, inbox_query(from))?
+}
+
+fn patch(mut s: Session, file_id: str, body: str) needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let req = Request { method: "PATCH", url: "${s.ends.api}/drive/v3/files/$file_id?fields=id", headers: JSON_TYPE, body: std.bytes.of_str(body) }
+    // Supprimé entre-temps : il n'y a plus rien à marquer.
+    let _ = call(mut s, req) catch { Fault.Missing => return, _ => ? }
+}
+
+pub fn Session.mark_received(mut s: Session, file_id: str) needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    patch(mut s, file_id, r#"{"appProperties":{"consumed":"true"}}"#)?
+}
+
+/// Met à la corbeille les drops reçus depuis plus de « days » jours. Rend leur nombre.
+pub fn Session.clean(mut s: Session, days: u64) -> u64 needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let limit = std.time.Timestamp { ns: (now_s() - days.to_i64() * 86_400) * 1_000_000_000 }
+    let old = search(mut s, "trashed=false and mimeType!='$FOLDER_TYPE' and createdTime<'${stamp_of(limit)}' and appProperties has { key='app' and value='$APP' } and appProperties has { key='consumed' and value='true' }")?
+    for f in old { patch(mut s, f.file_id, r#"{"trashed":true}"#)? }
+    old.len()
+}
+
+// --------------------------------------------------------------- Envoi
+
+const FOLDER_TYPE: str = "application/vnd.google-apps.folder"
+
+fn ensure_folder(mut s: Session) needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    if !s.folder_id.is_empty() { return }
+    let found = search(mut s, "mimeType='$FOLDER_TYPE' and trashed=false and appProperties has { key='app' and value='$APP' } and appProperties has { key='type' and value='folder' }")?
+    if found.get_view(0) is .Some(f) {
+        s.folder_id = f.file_id.clone()
+    } else {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("name")
+        w.str("BloodDrop")
+        w.key("mimeType")
+        w.str(FOLDER_TYPE)
+        w.key("appProperties")
+        w.begin_object()
+        w.key("app")
+        w.str(APP)
+        w.key("type")
+        w.str("folder")
+        w.end_object()
+        w.end_object()
+        let body = std.bytes.of_str(std.json.Writer.finish(move w))
+        let r = attempt(mut s, Request { method: "POST", url: "${s.ends.api}/drive/v3/files?fields=id", headers: JSON_TYPE, body })?
+        let .Some(id) = text_at(json_of(r)?, "id") else { fail .Garbled }
+        s.folder_id = id
+    }
+    s.dirty = true
+}
+
+/// Ce qu'on s'apprête à envoyer.
+pub struct Parcel { id: str, name: str, mime: str, kind: Kind }
+
+pub fn Parcel.meta(p: Parcel, folder_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("name")
+    w.str(p.name)
+    w.key("mimeType")
+    w.str(p.mime)
+    w.key("parents")
+    w.begin_array()
+    w.str(folder_id)
+    w.end_array()
+    w.key("appProperties")
+    w.begin_object()
+    for pair in [("app", APP), ("v", VERSION), ("id", p.id.clone()), ("source", Side.Windows.text()), ("type", p.kind.text()), ("consumed", "false")] {
+        w.key(pair.0)
+        w.str(pair.1)
+    }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Corps multipart/related : métadonnées puis contenu.
+pub fn multipart(boundary: str, meta: str, mime: str, content: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(content.len() + meta.len() + 512)
+    b.push_str("--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$meta\r\n")
+    b.push_str("--$boundary\r\nContent-Type: $mime\r\n\r\n")
+    b.push_bytes(content)
+    b.push_str("\r\n--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Faux si le dossier BloodDrop a été mis à la corbeille : l'envoi est à refaire.
+fn landed(mut s: Session, r: Response) -> bool fails { Fault } {
+    let doc = json_of(r)?
+    let trashed = if doc.get_view("trashed") is .Some(v) { v.as_bool() ?? false } else { false }
+    if trashed { s.folder_id = "" }
+    !trashed
+}
+
+fn already_sent(mut s: Session, id: str) -> bool needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    !search(mut s, "trashed=false and appProperties has { key='id' and value='$id' }")?.is_empty()
+}
+
+fn send_small(mut s: Session, p: Parcel, content: [u8]) needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let tries: u64 = 0
+    let moved = false
+    while true {
+        ensure_folder(mut s)?
+        let boundary = "blooddrop-${p.id}"
+        let req = Request {
+            method: "POST"
+            url: "${s.ends.api}/upload/drive/v3/files?uploadType=multipart&fields=id,trashed"
+            headers: "Content-Type: multipart/related; boundary=$boundary\r\n"
+            body: multipart(boundary, p.meta(s.folder_id), p.mime, content)
+        }
+        match try attempt(mut s, req) {
+            .Ok(r) => {
+                if landed(mut s, r)? { return }
+                if moved { fail .Missing }
+                moved = true
+            }
+            .Err(f) => {
+                if f == .Missing && !moved {
+                    s.folder_id = ""
+                    moved = true
+                } else {
+                    if !wait_before_retry(f, tries) { fail f }
+                    tries += 1
+                    // La réponse a pu se perdre après un envoi réussi.
+                    if already_sent(mut s, p.id)? { return }
+                }
+            }
+        }
+    }
+}
+
+/// Position suivante d'après « Range: bytes=0-N », ou 0.
+pub fn next_offset(r: Response) -> u64 {
+    let range = r.header("Range") ?? return 0
+    let at = range.find("-") ?? return 0
+    (std.num.parse_u64(range[at + 1..]) ?? return 0) + 1
+}
+
+fn send_large(mut s: Session, p: Parcel, fd: std.os.Fd, size: u64) needs { Http, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    ensure_folder(mut s)?
+    let start = Request {
+        method: "POST"
+        url: "${s.ends.api}/upload/drive/v3/files?uploadType=resumable&fields=id,trashed"
+        headers: "${JSON_TYPE}X-Upload-Content-Type: ${p.mime}\r\nX-Upload-Content-Length: $size\r\n"
+        body: std.bytes.of_str(p.meta(s.folder_id))
+    }
+    let opened = call(mut s, start) catch {
+        Fault.Missing => {
+            s.folder_id = ""
+            ensure_folder(mut s)?
+            call(mut s, Request { body: std.bytes.of_str(p.meta(s.folder_id)), ..start })?
+        }
+        _ => ?
+    }
+    let .Some(target) = opened.header("Location") else { fail .Garbled }
+    let at: u64 = 0
+    let tries: u64 = 0
+    let resync = false
+    while true {
+        let req = if resync {
+            Request { method: "PUT", url: target.clone(), headers: "Content-Range: bytes */$size\r\n" }
+        } else {
+            let end = std.num.min(at + CHUNK, size)
+            Request {
+                method: "PUT"
+                url: target.clone()
+                headers: "Content-Range: bytes $at-${end - 1}/$size\r\n"
+                body: std.sys.Fs.read_exact_at(fd, at, end - at)?
+            }
+        }
+        // L'adresse d'envoi vaut autorisation : le jeton n'est pas joint.
+        let r = Http.send(req, "") catch { NetError { code } => {
+            let f = Fault.Offline { code }
+            if !wait_before_retry(f, tries) { fail f }
+            tries += 1
+            resync = true
+            continue
+        } }
+        if r.status == 200 || r.status == 201 {
+            if !landed(mut s, r)? { fail .Missing }
+            return
+        }
+        if r.status == 308 {
+            let next = next_offset(r)
+            if next > at { tries = 0 }
+            at = next
+            resync = false
+            continue
+        }
+        let f = fault_of(r)
+        if !wait_before_retry(f, tries) { fail f }
+        tries += 1
+        resync = true
+    }
+}
+
+/// Envoie un texte ou un lien. Rend la note envoyée.
+pub fn Session.send_note(mut s: Session, content: str) -> Note needs { Http, std.sys.Clock, std.sys.Random } fails { Fault, std.os.Errno } {
+    let kind = classify(content)
+    let body = if kind == .Url { content.trim() } else { content.clone() }
+    let note = Note { id: new_id()?, kind, content: body, source: Side.Windows.text(), created_at: stamp_of(std.sys.Clock.wall()) }
+    let p = Parcel { id: note.id.clone(), name: note_name(note.created_at, note.id), mime: "application/json", kind }
+    send_small(mut s, p, note.encode())?
+    note
+}
+
+/// Envoie un texte trop long pour une note, sous forme de fichier.
+pub fn Session.send_text_file(mut s: Session, name: str, content: str) -> str needs { Http, std.sys.Clock, std.sys.Random } fails { Fault, std.os.Errno } {
+    let p = Parcel { id: new_id()?, name: name.clone(), mime: "text/plain", kind: .File }
+    send_small(mut s, p, content)?
+    p.id
+}
+
+/// Envoie un fichier tel quel. Rend l'identifiant du drop.
+pub fn Session.send_file(mut s: Session, path: str, name: str) -> str
+    needs { Http, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { Fault, std.os.Errno, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let p = Parcel { id: new_id()?, name: name.clone(), mime: mime_of(name), kind: .File }
+    if size <= SMALL {
+        send_small(mut s, p, std.sys.Fs.read_exact_at(fd, 0, size)?)?
+    } else {
+        send_large(mut s, p, fd, size)?
+    }
+    p.id
+}
+
+// ----------------------------------------------------------- Réception
+
+/// Contenu d'une note. Vérifie qu'elle correspond à ses métadonnées.
+pub fn Session.read_note(mut s: Session, f: Remote) -> Note needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    // Le JSON peut multiplier la taille du texte par six (échappements).
+    let r = call(mut s, Request { method: "GET", url: "${s.ends.api}/drive/v3/files/${f.file_id}?alt=media", max: NOTE_MAX * 6 + 4096 })?
+    let .Some(note) = Note.decode(r.body) else { fail .Garbled }
+    if note.id != f.id || f.kind != .Some(note.kind) || note.content.len() > NOTE_MAX { fail .Garbled }
+    if note.kind == .Url && !is_web_url(note.content) { fail .Garbled }
+    note
+}
+
+/// Télécharge dans dir. Rend le chemin final.
+pub fn Session.fetch_file(mut s: Session, f: Remote, dir: str) -> str
+    needs { Http, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let part = std.path.join(dir, ".${f.id}.part")
+    errdefer remove_quiet(part)
+    write_part(mut s, f, part)?
+    let name = safe_name(f.name)
+    let n: u64 = 1
+    let path = std.path.join(dir, name)
+    while std.sys.Fs.exists(path)? {
+        n += 1
+        path = std.path.join(dir, numbered(name, n))
+    }
+    std.sys.Fs.rename(part, path)?
+    path
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+fn write_part(mut s: Session, f: Remote, part: str) needs { Http, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let fd = std.sys.Fs.open(part, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < f.size {
+        let end = std.num.min(at + CHUNK, f.size)
+        let r = call(mut s, Request {
+            method: "GET"
+            url: "${s.ends.api}/drive/v3/files/${f.file_id}?alt=media"
+            headers: "Range: bytes=$at-${end - 1}\r\n"
+            max: end - at
+        })?
+        if r.body.len() != end - at { fail .Corrupt }
+        std.sys.Fs.write_all(fd, r.body)?
+        hash.update(r.body)
+        at = end
+    }
+    let sum: [u8; 32] = [0; 32]
+    std.crypto.Sha256.finish_into(hash, mut sum)
+    if !f.sha256.is_empty() && std.enc.hex_str(sum) != f.sha256 { fail .Corrupt }
+}

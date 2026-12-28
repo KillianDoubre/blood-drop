@@ -1,0 +1,36 @@
+/// Accès HTTP vu comme un service : WinHTTP en production, une réponse fabriquée dans les tests.
+namespace blooddrop
+
+pub struct Request { method: str, url: str, headers: str = "", body: Vec<u8> = [], max: u64 = 1_048_576 }
+
+pub struct Response { status: u64, head: str = "", body: Vec<u8> = [] }
+
+/// code : erreur Win32. 1223 signifie « annulé » (l'utilisateur quitte).
+@derive(Copy, Eq, Show)
+pub struct NetError { code: i64 }
+
+pub service Http {
+    /// bearer vide : pas d'en-tête Authorization.
+    fn send(req: Request, bearer: str) -> Response fails { NetError };
+}
+
+/// Valeur d'un en-tête, sans tenir compte de la casse du nom.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    for line in r.head.lines() {
+        let at = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(line[0..at], name) { return .Some(line[at + 1..].clone().trim()) }
+    }
+    .None
+}
+
+/// a=1&b=2, encodé pour une URL ou un formulaire.
+pub fn form(pairs: [(str, str)]) -> str {
+    let out = ""
+    for p in pairs {
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, p.0, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, p.1, .Component)
+    }
+    out
+}
