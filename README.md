@@ -1,6 +1,15 @@
-![Blood Drop](assets/brandmark.png)
+# Blood Drop: AirDrop-style sharing for Windows and Android, built with Blood
 
-Personal sharing of text, links and files between a Windows 11 PC and an Android phone, through your own Google Drive.
+![Blood Drop logo](assets/brandmark.png)
+
+Blood Drop sends text, links and files both ways between a Windows 11 PC and an Android phone, through your own Google Drive. The Windows app is written in the [Blood programming language](https://blood-lang.org) (blood-lang), the Android app in Kotlin.
+
+- **No third-party server**: your devices only talk to your Google Drive, and the app can only access the files it creates.
+- **Built into both systems**: right-click menu, tray icon and notifications on Windows, share menu on Android.
+- **Command line included**: `blooddrop send "Hello"`.
+- **A real-world Blood project**: tray daemon, OAuth 2.0, SQLite, C interop (FFI) and tests.
+
+## Get started
 
 1. [Set up Google](docs/GOOGLE_DRIVE_SETUP.md)
 2. [Install](docs/INSTALL.md)
