@@ -13,9 +13,9 @@ Package {
     ffi: Ffi {
         symbols: ["bd_*"]
         windows: Link {
-            c_sources: ["native/shim.c"]
+            c_sources: ["native/shim.c", "native/window.c"]
             c_flags: ["-std=c17", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-Wall", "-Wextra"]
-            libs: ["user32", "gdi32", "shell32", "ole32", "uuid", "comdlg32", "crypt32", "winhttp", "runtimeobject"]
+            libs: ["user32", "gdi32", "shell32", "ole32", "uuid", "comdlg32", "crypt32", "winhttp", "runtimeobject", "dwmapi", "gdiplus"]
         }
     }
 }

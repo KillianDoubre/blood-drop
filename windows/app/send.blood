@@ -1,6 +1,31 @@
 /// Envoi vers le téléphone, commun à la CLI, au tray et à l'Explorateur.
 namespace blooddrop
 
+/// Un texte ou un lien à envoyer maintenant.
+pub fn text_entry(text: str) -> Entry needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let kind = classify(text)
+    Entry { id: new_id()?, sent: true, kind, content: if kind == .Url { text.trim() } else { text.clone() }, at: now_s() }
+}
+
+pub fn file_entry(path: str) -> Entry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind != .File { fail std.sys.io(.IsDir, path) }
+    Entry { id: new_id()?, sent: true, kind: .File, path: path.clone(), at: now_s() }
+}
+
+/// Envoie une entrée, sans toucher à l'historique.
+fn send_entry(mut s: Session, e: Entry) needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault, std.sys.IoError } {
+    if e.kind == .File {
+        s.send_file(e.id, e.path, file_name(e.path))?
+        return
+    }
+    let at = stamp_of(std.time.Timestamp { ns: e.at * 1_000_000_000 })
+    if e.content.len() > NOTE_MAX {
+        s.send_text_file(e.id, "texte-${at[0..10]}.txt", e.content)?
+    } else {
+        s.send_note(Note { id: e.id.clone(), kind: e.kind, content: e.content.clone(), source: Side.Windows.text(), created_at: at })?
+    }
+}
+
 /// Envoie et enregistre dans l'historique. Rend une phrase de résultat.
 pub fn send_one(h: Home, mut s: Session, what: Clip) -> str
     needs { Http, std.sys.Fs, std.sys.Clock, std.sys.Random }
@@ -10,27 +35,52 @@ pub fn send_one(h: Home, mut s: Session, what: Clip) -> str
         .Empty => "Rien à envoyer : le presse-papiers est vide."
         .Text(text) => {
             if text.trim().is_empty() { return "Rien à envoyer : le texte est vide." }
-            if text.len() > NOTE_MAX {
-                let at = stamp_of(std.sys.Clock.wall())
-                let id = s.send_text_file("texte-${at[0..10]}.txt", text)?
-                remember(db, Entry { id, sent: true, kind: .File, path: "texte-${at[0..10]}.txt", at: now_s() }) ?? ()
-                return "Texte long envoyé comme fichier."
-            }
-            let note = s.send_note(text)?
-            let said = if note.kind == .Url { "Lien envoyé." } else { "Texte envoyé." }
+            let e = text_entry(text)?
+            send_entry(mut s, e)?
             // L'envoi a réussi : un historique indisponible ne doit pas le faire passer pour un échec.
-            remember(db, Entry { id: note.id, sent: true, kind: note.kind, content: note.content, at: now_s() }) ?? ()
-            said
+            remember(db, e) ?? ()
+            if text.len() > NOTE_MAX { "Texte long envoyé comme fichier." } else if e.kind == .Url { "Lien envoyé." } else { "Texte envoyé." }
         }
         .Files(paths) => {
-            let last = ""
             for path in paths {
-                if std.sys.Fs.stat(path)?.kind != .File { fail std.sys.io(.IsDir, path) }
-                last = file_name(path)
-                let id = s.send_file(path, last)?
-                remember(db, Entry { id, sent: true, kind: .File, path: path.clone(), at: now_s() }) ?? ()
+                let e = file_entry(path)?
+                send_entry(mut s, e)?
+                remember(db, e) ?? ()
             }
-            if paths.len() == 1 { "$last envoyé." } else { "${paths.len()} fichiers envoyés." }
+            if paths.len() == 1 { "${file_name(paths[0])} envoyé." } else { "${paths.len()} fichiers envoyés." }
+        }
+    }
+}
+
+/// Envoie ce que la fenêtre a mis en attente. Une panne passagère laisse la suite en attente et remonte à l'appelant.
+pub fn send_waiting(h: Home, mut s: Session) needs { Http, Shim, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let db = h.file("history.db")
+    let list = outbox(db) catch { _ => return }
+    for item in list {
+        if !item.1.is_empty() { continue }
+        let id = item.0.clone()
+        let found = recall(db, id) catch { _ => return }
+        let .Some(e) = found else {
+            settle(db, id) ?? ()
+            continue
+        }
+        let why = try {
+            send_entry(mut s, e)?
+            ""
+        } catch {
+            std.sys.IoError { kind, path } => io_say(kind, path)
+            Fault.Offline { code } => fail Fault.Offline { code }
+            Fault.Busy { seconds } => fail Fault.Busy { seconds }
+            Fault.SignIn => fail Fault.SignIn
+            f => f.say()
+        }
+        if why.is_empty() {
+            settle(db, id) ?? ()
+            // La fenêtre montre déjà le résultat quand elle est ouverte.
+            if e.kind == .File && Shim.win_is_open() == 0 { notify(plain_toast("Envoyé au téléphone", file_name(e.path))) }
+        } else {
+            set_error(db, id, why) ?? ()
+            notify(plain_toast("Envoi impossible", why))
         }
     }
 }

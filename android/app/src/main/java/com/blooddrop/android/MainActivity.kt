@@ -2,6 +2,7 @@ package com.blooddrop.android
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -11,7 +12,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.view.View
 import android.view.ViewGroup
@@ -23,14 +23,22 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val DATE = DateTimeFormatter.ofPattern("dd/MM/yyyy\u00a0'à'\u00a0HH:mm") // insécable : la date ne se coupe pas
 
 class MainActivity : ComponentActivity() {
     private val ui = Handler(Looper.getMainLooper())
@@ -38,6 +46,8 @@ class MainActivity : ComponentActivity() {
     private var checking = false
     private lateinit var status: TextView
     private lateinit var signIn: View
+    private lateinit var pull: SwipeRefreshLayout
+    private var opened: SwipeRow? = null
 
     private val consent = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
         if (it.resultCode == Activity.RESULT_OK) check() else status.text = "Connexion annulée"
@@ -52,7 +62,14 @@ class MainActivity : ComponentActivity() {
     private val reload = Runnable {
         app.io.execute {
             val all = app.store.recent()
-            ui.post { rows.submitList(all); findViewById<View>(R.id.empty).isVisible = all.isEmpty() }
+            ui.post {
+                // Sans cela, un nouvel élément arrive au-dessus de l'écran et passe inaperçu.
+                val list = findViewById<RecyclerView>(R.id.list)
+                val top = !list.canScrollVertically(-1)
+                rows.submitList(all) { if (top) list.scrollToPosition(0) }
+                findViewById<View>(R.id.empty).isVisible = all.isEmpty()
+                findViewById<View>(R.id.clear).isVisible = all.isNotEmpty()
+            }
         }
     }
     private val poll = Runnable { check() }
@@ -75,7 +92,12 @@ class MainActivity : ComponentActivity() {
             input.text.clear()
         }
         findViewById<View>(R.id.attach).setOnClickListener { pick.launch(arrayOf("*/*")) }
-        findViewById<View>(R.id.refresh).setOnClickListener { check() }
+        pull = findViewById(R.id.pull)
+        pull.setColorSchemeColors(getColor(R.color.accent))
+        pull.setProgressBackgroundColorSchemeColor(getColor(R.color.surface))
+        pull.setOnRefreshListener { check() }
+        findViewById<View>(R.id.refresh).setOnClickListener { pull.isRefreshing = true; check() }
+        findViewById<View>(R.id.clear).setOnClickListener { askClear() }
         signIn.setOnClickListener { askConsent() }
         if (savedInstanceState == null && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -105,12 +127,33 @@ class MainActivity : ComponentActivity() {
             val error = try { Inbox.check(app); null } catch (e: IOException) { e }
             ui.post {
                 checking = false
+                pull.isRefreshing = false
                 val signedOut = error is DriveError && error.why == DriveError.Why.SIGN_IN
                 signIn.isVisible = signedOut
                 status.text = when (error) { null -> "À jour"; is DriveError -> error.message; else -> "Hors ligne" }
                 if (app.onScreen && !signedOut) ui.postDelayed(poll, 10_000)
             }
         }
+    }
+
+    private fun askClear() = app.io.execute {
+        val all = app.store.settled()
+        val waiting = all.count { it.state == State.REMOTE }
+        val text = "L'historique de ce téléphone sera vidé. Les fichiers téléchargés restent dans Téléchargements/Blood Drop, et le PC garde son propre historique." + when (waiting) {
+            0 -> ""
+            1 -> "\n\nUn fichier n'est pas encore téléchargé : vous ne pourrez plus le récupérer ici."
+            else -> "\n\n$waiting fichiers ne sont pas encore téléchargés : vous ne pourrez plus les récupérer ici."
+        }
+        ui.post {
+            if (isFinishing || isDestroyed) return@post
+            AlertDialog.Builder(this).setTitle("Tout effacer ?").setMessage(text).setNegativeButton("Annuler", null)
+                .setPositiveButton("Effacer") { _, _ -> delete(all) }.show()
+        }
+    }
+
+    private fun delete(drops: List<Drop>) {
+        opened = null
+        app.io.execute { Work.delete(this, drops) }
     }
 
     private fun askConsent() {
@@ -151,9 +194,7 @@ class MainActivity : ComponentActivity() {
             else -> "Reçu du PC"
         }
         val size = if (d.kind == Kind.FILE) Formatter.formatShortFileSize(this, d.size) + " · " else ""
-        val now = System.currentTimeMillis()
-        val age = if (now - d.at < DateUtils.MINUTE_IN_MILLIS) "à l'instant" else DateUtils.getRelativeTimeSpanString(d.at, now, DateUtils.MINUTE_IN_MILLIS)
-        return "$size$what · $age"
+        return "$size$what · ${DATE.format(Instant.ofEpochMilli(d.at).atZone(ZoneId.systemDefault()))}"
     }
 
     private inner class Rows : ListAdapter<Drop, Row>(object : DiffUtil.ItemCallback<Drop>() {
@@ -168,13 +209,28 @@ class MainActivity : ComponentActivity() {
             row.title.text = d.name.ifEmpty { d.content.take(500) }
             row.detail.text = detail(d)
             row.itemView.alpha = if (d.sent) 0.8f else 1f
-            row.itemView.setOnClickListener { tap(d) }
+            row.swipe.close(animate = false)
+            row.swipe.onOpen = { if (opened !== it) opened?.close(); opened = it }
+            row.trash.setOnClickListener { delete(listOf(d)) }
+            row.card.setOnClickListener { tap(d) }
+            // Le glissement n'existe pas avec TalkBack : même action dans son menu.
+            ViewCompat.setAccessibilityDelegate(row.card, object : AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.addAction(AccessibilityNodeInfoCompat.AccessibilityActionCompat(R.id.trash, "Supprimer"))
+                }
+                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?) =
+                    if (action == R.id.trash) { delete(listOf(d)); true } else super.performAccessibilityAction(host, action, args)
+            })
             row.copy.isVisible = d.kind != Kind.FILE
             row.copy.setOnClickListener { copy(d.content) }
         }
     }
 
     private class Row(v: View) : RecyclerView.ViewHolder(v) {
+        val swipe = v as SwipeRow
+        val card: View = v.findViewById(R.id.card)
+        val trash: View = v.findViewById(R.id.trash)
         val icon: ImageView = v.findViewById(R.id.icon)
         val title: TextView = v.findViewById(R.id.title)
         val detail: TextView = v.findViewById(R.id.detail)

@@ -7,8 +7,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import java.util.concurrent.CopyOnWriteArraySet
 
-/** WAITING : à envoyer. REMOTE : fichier du PC encore sur Drive. LOADING : en téléchargement. DONE : envoyé, ou reçu. */
-enum class State { WAITING, FAILED, REMOTE, LOADING, DONE }
+/** WAITING : à envoyer. REMOTE : fichier du PC encore sur Drive. LOADING : en téléchargement. DONE : envoyé, ou reçu. GONE : supprimé. */
+enum class State { WAITING, FAILED, REMOTE, LOADING, DONE, GONE }
 
 /**
  * Une ligne de l'historique.
@@ -44,7 +44,20 @@ class Store(context: Context) : SQLiteOpenHelper(context, "history.db", null, 1)
 
     fun update(id: String, state: State, error: String = "", path: String? = null) {
         val v = ContentValues().apply { put("state", state.name); put("error", error); path?.let { put("path", it) } }
-        writableDatabase.update("drops", v, "id=?", arrayOf(id))
+        // Un envoi qui se termine ne fait pas réapparaître un élément supprimé.
+        writableDatabase.update("drops", v, "id=? AND state<>'GONE'", arrayOf(id))
+        changed()
+    }
+
+    /** Efface le contenu mais garde l'id : sinon, un drop pas encore marqué sur Drive reviendrait. */
+    fun delete(ids: List<String>) {
+        val v = ContentValues().apply { put("state", State.GONE.name); for (k in listOf("content", "name", "path", "upload", "error")) put(k, "") }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (id in ids) db.update("drops", v, "id=?", arrayOf(id))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
         changed()
     }
 
@@ -52,9 +65,13 @@ class Store(context: Context) : SQLiteOpenHelper(context, "history.db", null, 1)
         writableDatabase.update("drops", ContentValues().apply { put("upload", address) }, "id=?", arrayOf(id))
     }
 
-    fun has(id: String) = get(id) != null
-    fun get(id: String) = query("WHERE id=?", id).firstOrNull()
-    fun recent() = query("ORDER BY at DESC, rowid DESC LIMIT 200")
+    /** Vrai aussi pour un élément supprimé. */
+    fun has(id: String) = query("WHERE id=?", id).isNotEmpty()
+    fun get(id: String) = query("WHERE id=? AND state<>'GONE'", id).firstOrNull()
+    fun recent() = query("WHERE state<>'GONE' ORDER BY at DESC, rowid DESC LIMIT 200")
+
+    /** Tout ce que « Tout effacer » retire : les transferts en cours restent. */
+    fun settled() = query("WHERE state NOT IN ('GONE','WAITING','LOADING')")
 
     private fun query(tail: String, vararg args: String): List<Drop> =
         // content est borné : une ligne trop grande ferait échouer le curseur (2 Mo).

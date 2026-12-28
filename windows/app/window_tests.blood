@@ -1,0 +1,14 @@
+namespace blooddrop
+
+test "fenêtre : lignes et état" {
+    // 1 798 479 240 : 28 décembre 2026, 17:34 UTC.
+    assert date_text(1_798_479_240, 3600) == "28/12/2026 à 18:34"
+    let a = Entry { id: "a", sent: false, kind: .Text, content: " un\r\ndeux\u{1f}\u{1e}x", at: 0 }
+    let b = Entry { id: "b", sent: true, kind: .File, path: "C:\\d\\é.txt", at: 0 }
+    assert row_text(a, .None, 0) == "a\u{1f}0\u{1f}0\u{1f}un\ndeux  x\u{1f}Reçu du téléphone · 01/01/1970 à 00:00\u{1e}"
+    assert row_text(b, .None, 0) == "b\u{1f}2\u{1f}1\u{1f}é.txt\u{1f}Envoyé au téléphone · 01/01/1970 à 00:00\u{1e}"
+    assert row_text(b, .Some(""), 0).contains("En attente d'envoi ·") && row_text(b, .Some("Plein."), 0).contains("Plein. Cliquez pour réessayer.")
+    // bit 0 : pause, bits 1 et 2 : santé + 1, puis compteur.
+    assert daemon_text(8 * 5 + 2, true).0 == "À jour" && daemon_text(3, true).0 == "En pause" && daemon_text(0, true).0 == "Recherche…"
+    assert daemon_text(6, true).1 && daemon_text(2, false).1 && !daemon_text(-1, true).1
+}

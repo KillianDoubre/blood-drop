@@ -28,7 +28,7 @@ class DriveError(val why: Why, message: String, val waitSeconds: Long = 0) : IOE
 }
 
 /** Un drop présent sur Drive. */
-data class Remote(val fileId: String, val name: String, val size: Long, val sha256: String, val id: String, val kind: Kind?, val version: String)
+data class Remote(val fileId: String, val name: String, val size: Long, val sha256: String, val id: String, val kind: Kind?, val version: String, val created: String = "")
 
 /** Ce que l'appelant garde entre deux utilisations. */
 interface Memory {
@@ -97,7 +97,7 @@ class Drive(private val base: String, private val memory: Memory, private val to
                 val f = files.getJSONObject(i)
                 val p = f.optJSONObject("appProperties") ?: continue
                 all += Remote(f.optString("id"), f.optString("name"), f.optString("size").toLongOrNull() ?: 0, f.optString("sha256Checksum"),
-                    p.optString("id"), Kind.of(p.optString("type")), p.optString("v"))
+                    p.optString("id"), Kind.of(p.optString("type")), p.optString("v"), f.optString("createdTime"))
             }
             page = o.optString("nextPageToken").ifEmpty { null }
         } while (page != null)

@@ -1,5 +1,6 @@
 package com.blooddrop.android
 
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Intent
@@ -7,10 +8,14 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.work.Data
 import androidx.work.ListenableWorker.Result
 import androidx.work.Worker
@@ -18,6 +23,7 @@ import androidx.work.testing.TestListenableWorkerBuilder
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.URL
+import java.time.Duration
 import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -31,6 +37,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
 
 /** Vraie application, faux Android, faux Drive : gradlew testDebugUnitTest -PfakeDrive=http://127.0.0.1:8123 */
 @RunWith(RobolectricTestRunner::class)
@@ -144,12 +151,59 @@ class AppTest {
         File("build/screen.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
 
         fun row(text: String) = (0 until list.childCount).map { list.getChildAt(it) }.first { it.findViewById<TextView>(R.id.title).text == text }
-        row("Bonjour 🩸 du PC").performClick()
+        fun card(text: String) = row(text).findViewById<View>(R.id.card)
+        card("Bonjour 🩸 du PC").performClick()
         assertEquals("Bonjour 🩸 du PC", a.getSystemService(ClipboardManager::class.java).primaryClip!!.getItemAt(0).text)
-        row("https://example.com/pc").performClick()
+        card("https://example.com/pc").performClick()
         assertEquals("https://example.com/pc", shadowOf(a).nextStartedActivity.dataString)
         a.findViewById<EditText>(R.id.input).setText("depuis l'écran")
         a.findViewById<View>(R.id.send).performClick()
         until("envoi depuis l'écran") { app.store.recent().any { it.content == "depuis l'écran" } }
+
+        // Un court glissement se referme, un long découvre la poubelle.
+        fun swipe(v: View, distance: Float) {
+            val t = SystemClock.uptimeMillis()
+            for ((i, x) in listOf(0f, .3f, .6f, 1f, 1f).withIndex()) {
+                val action = when (i) { 0 -> MotionEvent.ACTION_DOWN; 4 -> MotionEvent.ACTION_UP; else -> MotionEvent.ACTION_MOVE }
+                v.dispatchTouchEvent(MotionEvent.obtain(t, t + i * 16, action, 200f + distance * x, 40f, 0))
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400))
+        }
+        until("liste à jour") { list.childCount == 6 }
+        val target = row("Bonjour 🩸 du PC")
+        swipe(target, 40f)
+        assertEquals(0f, target.findViewById<View>(R.id.card).translationX)
+        swipe(target, 300f)
+        assertTrue(target.findViewById<View>(R.id.card).translationX > 0)
+        val swiped = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+        root.draw(Canvas(swiped))
+        File("build/swipe.png").outputStream().use { swiped.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val gone = app.store.recent().first { it.content == "Bonjour 🩸 du PC" }.id
+        target.findViewById<View>(R.id.trash).performClick()
+        until("suppression") { app.store.get(gone) == null }
+        assertTrue("l'id reste connu, le drop ne revient pas", app.store.has(gone))
+
+        // Tirer vers le bas montre le cercle, le temps de la recherche.
+        val pull = a.findViewById<SwipeRefreshLayout>(R.id.pull)
+        until("recherche précédente finie") { !pull.isRefreshing }
+        val t = SystemClock.uptimeMillis()
+        for (i in 0..20) {
+            val action = when (i) { 0 -> MotionEvent.ACTION_DOWN; 20 -> MotionEvent.ACTION_UP; else -> MotionEvent.ACTION_MOVE }
+            pull.dispatchTouchEvent(MotionEvent.obtain(t, t + i * 16, action, 300f, 60f + i * 40, 0))
+        }
+        assertTrue(pull.isRefreshing)
+        // Robolectric ne termine pas l'animation du cercle, qui lance la recherche.
+        val end = View::class.java.getDeclaredMethod("onAnimationEnd").apply { isAccessible = true }
+        for (i in 0 until pull.childCount) if (pull.getChildAt(i) is ImageView) end.invoke(pull.getChildAt(i))
+        until("recherche finie") { !pull.isRefreshing }
+
+        // Tout effacer demande confirmation et garde l'envoi en attente.
+        a.findViewById<View>(R.id.clear).performClick()
+        until("question") { ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true }
+        assertTrue(app.store.recent().size > 1)
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        until("tout effacé") { app.store.recent().map { it.content } == listOf("depuis l'écran") }
+        Work.delete(app, app.store.recent())
+        assertEquals(0, app.store.recent().size)
     }
 }

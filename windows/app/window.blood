@@ -1,0 +1,170 @@
+/// Fenêtre ouverte depuis l'icône. Elle a son propre processus : elle répond même pendant un gros transfert du daemon.
+namespace blooddrop
+
+const WIN_ACT: i32 = 1
+const WIN_SIDE: i32 = 2
+const WIN_DELETE: i32 = 3
+const WIN_CLEAR: i32 = 4
+const WIN_REFRESH: i32 = 5
+const WIN_SEND: i32 = 6
+const WIN_FILES: i32 = 7
+const WIN_SIGN_IN: i32 = 8
+const WIN_CLOSE: i32 = 9
+
+/// « 28/12/2026 à 18:34 ». offset : décalage de l'heure locale, en secondes.
+pub fn date_text(at: i64, offset: i32) -> str {
+    let t = stamp_of(std.time.Timestamp { ns: (at + offset.to_i64()) * 1_000_000_000 })
+    "${t[8..10]}/${t[5..7]}/${t[0..4]} à ${t[11..16]}"
+}
+
+/// Une ligne au format lu par set_rows dans native/window.c. waiting : erreur d'un envoi pas encore fait, vide s'il attend.
+pub fn row_text(e: Entry, waiting: Option<str>, offset: i32) -> str {
+    let icon = match e.kind { .Text => "0", .Url => "1", .File => "2" }
+    let full = if e.kind == .File { file_name(e.path) } else { e.content.trim() }
+    let cut = full.floor_char_boundary(std.num.min(full.len(), 400))
+    let title = full[0..cut].clone().replace("\r", "").replace("\u{1e}", " ").replace("\u{1f}", " ")
+    let state = match waiting {
+        .Some(error) => if error.is_empty() { "En attente d'envoi" } else { "$error Cliquez pour réessayer." }
+        .None => if e.sent { "Envoyé au téléphone" } else { "Reçu du téléphone" }
+    }
+    "${e.id}\u{1f}$icon\u{1f}${if e.sent { "1" } else { "0" }}\u{1f}$title\u{1f}$state · ${date_text(e.at, offset)}\u{1e}"
+}
+
+/// Erreur d'un envoi pas encore fait, ou .None s'il n'est pas dans la file.
+pub fn error_of(list: Vec<(str, str)>, id: str) -> Option<str> {
+    for item in list { if item.0 == id { return .Some(item.1.clone()) } }
+    .None
+}
+
+/// state : voir bd_daemon_state. Rend le texte, et vrai s'il faut proposer la connexion.
+pub fn daemon_text(state: i32, signed: bool) -> (str, bool) {
+    if !signed { return ("Connexion à Google Drive requise.", true) }
+    if state < 0 { return ("Réception arrêtée", false) }
+    if state % 2 == 1 { return ("En pause", false) }
+    match (state / 2) % 4 {
+        1 => ("À jour", false)
+        2 => ("Hors ligne", false)
+        3 => ("Connexion à Google Drive requise.", true)
+        _ => ("Recherche…", false)
+    }
+}
+
+/// Copie, ouvre ou montre un élément. Négatif en cas d'échec.
+pub fn act(e: Entry, verb: Verb) -> i32 needs { Shim } {
+    match verb {
+        .Copy => if e.kind == .File { -1 } else { Shim.clip_set(e.content) }
+        .Folder => if e.kind == .File { Shim.reveal(e.path) } else { -1 }
+        .Open => match e.kind {
+            .Text => -1
+            .Url => if is_web_url(e.content) { Shim.open(e.content) } else { -1 }
+            .File => if is_executable(e.path) { Shim.reveal(e.path) } else { Shim.open(e.path) }
+        }
+    }
+}
+
+/// Le daemon relève et envoie tout de suite. S'il ne tourne pas, il est lancé.
+fn wake_daemon() needs { Shim } { if Shim.daemon_check() < 0 { let _ = Shim.spawn("daemon", 0) } }
+
+pub fn run_window(h: Home)
+    needs { Http, Shim, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { WinError } {
+    if checked(Shim.win_open())? == 0 { return }
+    let db = h.file("history.db")
+    let buf = Vec.filled<u8>(4_194_304, 0)
+    let shown = false
+    let rows = "?"
+    let status = ""
+    // Message passager, et l'heure où il disparaît.
+    let said = ""
+    let said_end: i64 = 0
+    // Compteur du daemon au moment d'« Actualiser ».
+    let asked: Option<i32> = .None
+    let asked_end: i64 = 0
+    let waiting: Vec<(str, str)> = []
+    loop {
+        let now = now_s()
+        // Base occupée : l'affichage précédent reste.
+        match try recent(db, 200) {
+            .Err(_) => {}
+            .Ok(list) => {
+                waiting = outbox(db) ?? waiting
+                let fresh = ""
+                for e in list { fresh.push(row_text(e, error_of(waiting, e.id), Shim.local_offset(e.at))) }
+                if fresh != rows {
+                    let _ = Shim.win_rows(fresh)
+                    rows = fresh
+                }
+                let unseen = false
+                for e in list { if !e.seen { unseen = true } }
+                if unseen { mark_all_seen(db) ?? () }
+            }
+        }
+        let state = Shim.daemon_state()
+        let (text, sign) = daemon_text(state, h.load_session() is .Some(_))
+        if asked is .Some(before) {
+            if state / 8 != before || now >= asked_end || state % 2 == 1 { asked = .None } else { text = "Actualisation…" }
+        }
+        if now < said_end { text = said.clone() }
+        if text != status {
+            let _ = Shim.win_status(text)
+            status = text
+        }
+        let _ = Shim.win_sign(if sign { 1 } else { 0 })
+        if !shown {
+            let _ = Shim.win_show()
+            shown = true
+        }
+        let n: u32 = 0
+        let cmd = Shim.win_wait(if waiting.is_empty() { 700 } else { 250 }, mut buf, mut n)
+        let arg = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        let word = ""
+        if cmd == WIN_CLOSE { return }
+        if cmd == WIN_ACT || cmd == WIN_SIDE {
+            let found = recall(db, arg) ?? .None
+            let .Some(e) = found else { continue }
+            let failed = (error_of(waiting, e.id) ?? "").len() > 0
+            if failed && cmd == WIN_ACT {
+                set_error(db, e.id, "") ?? ()
+                wake_daemon()
+                continue
+            }
+            // Un fichier envoyé est montré à sa place d'origine ; un fichier reçu s'ouvre.
+            let verb: Verb = if e.kind == .File { if e.sent || cmd == WIN_SIDE { .Folder } else { .Open } }
+                else if e.kind == .Text || cmd == WIN_SIDE { .Copy } else { .Open }
+            let rc = act(e, verb)
+            if rc < 0 { word = if e.kind == .File { "Fichier déplacé ou supprimé" } else { "Action impossible" } }
+            else if verb == .Copy { word = "Copié" }
+        }
+        if cmd == WIN_DELETE {
+            forget(db, arg) catch { _ => { word = "Suppression impossible" } }
+            rows = "?"
+        }
+        if cmd == WIN_CLEAR {
+            forget_all(db) catch { _ => { word = "Suppression impossible" } }
+            rows = "?"
+        }
+        if cmd == WIN_REFRESH {
+            wake_daemon()
+            asked = .Some(state / 8)
+            asked_end = now + 15
+        }
+        if cmd == WIN_SIGN_IN { let _ = Shim.spawn("auth", 1) }
+        if cmd == WIN_FILES || cmd == WIN_SEND {
+            let text = arg.replace("\r\n", "\n")
+            word = try {
+                if cmd == WIN_SEND { queue(db, text_entry(text)?)? }
+                else { for path in arg.lines() { queue(db, file_entry(path)?)? } }
+                ""
+            } catch {
+                std.sys.IoError { kind, path } => io_say(kind, path)
+                _ => "Envoi impossible : historique inaccessible"
+            }
+            if !word.is_empty() && cmd == WIN_SEND { let _ = Shim.win_draft(text) }
+            wake_daemon()
+        }
+        if !word.is_empty() {
+            said = word
+            said_end = now_s() + 3
+        }
+    }
+}

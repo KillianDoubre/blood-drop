@@ -10,6 +10,7 @@ pub fn usage() -> str {
       blooddrop send <fichier | texte | url>  envoyer au téléphone
       blooddrop send --clipboard              envoyer le presse-papiers
       blooddrop send --text <texte>           envoyer un texte tel quel
+      blooddrop window                        ouvrir la fenêtre
       blooddrop daemon                        recevoir en tâche de fond
       blooddrop receive                       relever une seule fois
       blooddrop history                       derniers éléments
@@ -26,6 +27,7 @@ pub enum Command {
     Auth(str)
     Logout
     Send { what: Clip, clipboard: bool, notify: bool }
+    Window
     Daemon
     Receive
     History
@@ -44,6 +46,7 @@ pub fn Command.parse(args: Vec<str>) -> Command {
         "auth" => .Auth(second)
         "logout" => .Logout
         "send" => parse_send(args)
+        "window" => .Window
         "daemon" => .Daemon
         "receive" => .Receive
         "history" => .History
@@ -127,6 +130,7 @@ fn auth(h: Home, given: str) -> u8
         h.save_session(mut s)?
         // La copie en clair déposée par l'installateur ne sert plus.
         std.sys.Fs.remove(h.file("oauth_client.json")) ?? ()
+        let _ = Shim.daemon_check()
         say("Connexion réussie. Elle est enregistrée, chiffrée, sur ce PC.")
         0
     } catch {
@@ -204,9 +208,13 @@ fn history(h: Home) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
         return 1
     } }
     if list.is_empty() { say("Aucun élément pour l'instant.") }
+    let waiting: Vec<(str, str)> = outbox(h.file("history.db")) ?? []
     for e in list {
         let when = stamp_of(std.time.Timestamp { ns: e.at * 1_000_000_000 })
-        let way = if e.sent { "envoyé" } else { "reçu  " }
+        let way = match error_of(waiting, e.id) {
+            .Some(error) => if error.is_empty() { "en attente" } else { "échec " }
+            .None => if e.sent { "envoyé" } else { "reçu  " }
+        }
         let what = if e.kind == .File { e.path.clone() } else { e.content.replace("\n", " ") }
         let cut = what.floor_char_boundary(std.num.min(what.len(), 90))
         let mark = if e.seen { " " } else { "•" }
@@ -222,15 +230,7 @@ fn handle(h: Home, uri: str) -> u8 needs { Shim, std.sys.Fs, std.sys.Clock } {
     let .Some(e) = found else { return 1 }
     // Seuls les éléments reçus ont des boutons.
     if e.sent { return 1 }
-    let rc: i32 = match verb {
-        .Copy => if e.kind == .File { -1 } else { Shim.clip_set(e.content) }
-        .Folder => if e.kind == .File { Shim.reveal(e.path) } else { -1 }
-        .Open => match e.kind {
-            .Text => -1
-            .Url => if is_web_url(e.content) { Shim.open(e.content) } else { -1 }
-            .File => if is_executable(e.path) { Shim.reveal(e.path) } else { Shim.open(e.path) }
-        }
-    }
+    let rc = act(e, verb)
     if rc < 0 && e.kind == .File { notify(plain_toast("Fichier introuvable", "Il a été déplacé ou supprimé.")) }
     if rc >= 0 { mark_seen(h.file("history.db"), id) ?? () }
     if rc < 0 { 1 } else { 0 }
@@ -261,6 +261,13 @@ pub fn main() -> u8 {
                 std.sys.Clock.sleep(std.time.millis(400))
                 say(if rc == 0 { "Notification envoyée à Windows. Si rien n'apparaît, vérifiez Paramètres > Système > Notifications." } else { "Windows a refusé la notification (code $rc)." })
                 if rc == 0 { 0 } else { 1 }
+            }
+            .Window => {
+                run_window(h) catch { WinError { code } => {
+                    say("Fenêtre impossible à ouvrir (erreur Windows $code).")
+                    return 1
+                } }
+                0
             }
             .Daemon => {
                 say("Blood Drop surveille Google Drive. Icône dans la zone de notification.")

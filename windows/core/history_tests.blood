@@ -24,3 +24,49 @@ test "historique : ajout, doublon, ordre" {
         assert unread(db)? == 0
     }
 }
+
+test "historique : suppression" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = t.join("h.db")?
+        for id in ["1", "2", "3"] { remember(db, Entry { id: id.clone(), sent: false, kind: .Text, content: "secret", at: 10 })? }
+        forget(db, "2")?
+        assert recent(db, 10)?.len() == 2 && recall(db, "2")? is .None && unread(db)? == 2
+        // L'id reste connu, et le même drop ne revient pas.
+        assert known(db, "2")? && !known(db, "9")?
+        remember(db, Entry { id: "2", sent: false, kind: .Text, content: "secret", at: 20 })?
+        assert recent(db, 10)?.len() == 2
+        forget_all(db)?
+        assert recent(db, 10)?.is_empty() && unread(db)? == 0 && known(db, "1")?
+    }
+}
+
+test "file d'envoi" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = t.join("h.db")?
+        for id in ["b", "a", "c", "d"] { queue(db, Entry { id: id.clone(), sent: true, kind: .Text, content: id.clone(), at: 10 })? }
+        set_error(db, "c", "plein")?
+        settle(db, "d")?
+        assert outbox(db)? == [("b", ""), ("a", ""), ("c", "plein")]
+        forget(db, "a")?
+        // Tout effacer garde ce qui attend encore, pas les échecs.
+        forget_all(db)?
+        assert outbox(db)? == [("b", "")]
+        let left = recent(db, 10)?
+        assert left.len() == 1 && left[0].id == "b"
+    }
+}
+
+test "historique : tri par date, pas par ordre d'arrivée" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = t.join("h.db")?
+        for at in [20i64, 30, 10] { remember(db, Entry { id: "$at", sent: at == 30, kind: .Text, content: "x", at })? }
+        let list = recent(db, 10)?
+        assert list[0].at == 30 && list[1].at == 20 && list[2].at == 10
+    }
+}

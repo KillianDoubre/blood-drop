@@ -8,6 +8,9 @@ pub struct Entry { id: str, sent: bool, kind: Kind, content: str = "", path: str
 
 const SCHEMA: str = "CREATE TABLE IF NOT EXISTS drops(id TEXT PRIMARY KEY, sent INTEGER NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL, seen INTEGER NOT NULL)"
 
+/// Éléments à envoyer. error : vide tant que l'envoi est en attente, sinon la raison de l'échec.
+const OUTBOX: str = "CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, error TEXT NOT NULL)"
+
 fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let tries: u64 = 0
     loop {
@@ -36,6 +39,7 @@ fn run_once(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs,
     let db = open_db(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
+    let _ = db.exec(OUTBOX)?
     let _ = db.exec_params(sql, params)?
 }
 
@@ -43,6 +47,7 @@ fn select(path: str, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Entry> needs {
     let db = open_db(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
+    let _ = db.exec(OUTBOX)?
     let rows = db.query_params(sql, params)?
     let out: Vec<Entry> = []
     for i in 0..rows.len() {
@@ -63,7 +68,9 @@ fn cell(rows: bsqlite.RowSet, row: u64, col: u64) -> str { if rows.cell(row, col
 
 fn number(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 { if rows.cell(row, col) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
 
-const COLS: str = "SELECT id, sent, kind, content, path, at, seen FROM drops"
+const COLS: str = "SELECT id, sent, kind, content, path, at, seen FROM drops WHERE kind<>'gone'"
+/// Une entrée supprimée ne garde que son id : sinon, un drop pas encore marqué sur Drive reviendrait.
+const ERASE: str = "UPDATE drops SET kind='gone', content='', path='', seen=1"
 
 /// Ajoute une entrée, non lue si elle est reçue. Un id déjà connu est laissé tel quel.
 pub fn remember(path: str, e: Entry) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
@@ -74,8 +81,63 @@ pub fn remember(path: str, e: Entry) needs { std.sys.Fs, std.sys.Clock } fails {
 }
 
 pub fn recall(path: str, id: str) -> Option<Entry> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let found = select(path, "$COLS WHERE id=?1", [bsqlite.OwnedVal.text(id)])?
+    let found = select(path, "$COLS AND id=?1", [bsqlite.OwnedVal.text(id)])?
     found.get_cloned(0)
+}
+
+/// Vrai aussi pour une entrée supprimée.
+pub fn known(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(OUTBOX)?
+    number(db.query_params("SELECT count(*) FROM drops WHERE id=?1", [bsqlite.OwnedVal.text(id)])?, 0, 0) != 0
+}
+
+/// Un envoi en attente est annulé.
+pub fn forget(path: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    settle(path, id)?
+    run(path, "$ERASE WHERE id=?1", [bsqlite.OwnedVal.text(id)])?
+}
+
+/// Ajoute une entrée à envoyer. L'historique d'abord, l'attente ensuite : le daemon trouve toujours le contenu.
+pub fn queue(path: str, e: Entry) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    remember(path, e)?
+    run(path, "INSERT OR IGNORE INTO outbox VALUES(?1,'')", [bsqlite.OwnedVal.text(e.id)]) catch { err => {
+        // Sans cela, l'élément paraîtrait envoyé.
+        run(path, "$ERASE WHERE id=?1", [bsqlite.OwnedVal.text(e.id)]) ?? ()
+        fail err
+    } }
+}
+
+/// (id, erreur), dans l'ordre d'envoi.
+pub fn outbox(path: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(OUTBOX)?
+    let none: Vec<bsqlite.OwnedVal> = []
+    let rows = db.query_params("SELECT id, error FROM outbox ORDER BY rowid", none)?
+    let out: Vec<(str, str)> = []
+    for i in 0..rows.len() { out.push((cell(rows, i, 0), cell(rows, i, 1))) }
+    out
+}
+
+/// L'envoi est fait, ou n'est plus voulu.
+pub fn settle(path: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    run(path, "DELETE FROM outbox WHERE id=?1", [bsqlite.OwnedVal.text(id)])?
+}
+
+/// Note un échec définitif, ou relance l'envoi avec une erreur vide.
+pub fn set_error(path: str, id: str, error: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    run(path, "UPDATE outbox SET error=?2 WHERE id=?1", [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(error)])?
+}
+
+/// Tout, sauf les envois en attente.
+pub fn forget_all(path: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let none: Vec<bsqlite.OwnedVal> = []
+    run(path, "DELETE FROM outbox WHERE error<>''", none)?
+    run(path, "$ERASE WHERE kind<>'gone' AND id NOT IN (SELECT id FROM outbox)", none)?
 }
 
 /// Les plus récentes d'abord.
@@ -88,6 +150,7 @@ pub fn unread(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsql
     let db = open_db(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
+    let _ = db.exec(OUTBOX)?
     let none: Vec<bsqlite.OwnedVal> = []
     number(db.query_params("SELECT count(*) FROM drops WHERE seen=0", none)?, 0, 0).to_u64()
 }

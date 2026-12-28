@@ -2,13 +2,12 @@
 // sorties dans des tampons fournis par l'appelant. Aucune logique métier ici.
 // Convention : résultat négatif = -(code d'erreur Win32).
 #define COBJMACROS
-#include <windows.h>
+#include "shim.h"
 #include <commdlg.h>
 #include <math.h>
 #include <roapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -18,15 +17,12 @@
 #include <winhttp.h>
 #include <winstring.h>
 
-typedef const uint8_t *In;
-
-static int32_t last_error(void) {
+int32_t last_error(void) {
     DWORD e = GetLastError();
     return e ? -(int32_t)e : -1;
 }
 
-// À libérer avec free().
-static wchar_t *widen(In s, size_t n) {
+wchar_t *widen(In s, size_t n) {
     if (n > INT_MAX / 4) return NULL;
     int w = n ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)s, (int)n, NULL, 0) : 0;
     if (n && !w) return NULL;
@@ -37,7 +33,7 @@ static wchar_t *widen(In s, size_t n) {
     return out;
 }
 
-static int32_t narrow(const wchar_t *s, uint8_t *out, size_t cap, uint32_t *len) {
+int32_t narrow(const wchar_t *s, uint8_t *out, size_t cap, uint32_t *len) {
     int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
     if (n <= 0) return last_error();
     *len = (uint32_t)n - 1;
@@ -265,9 +261,65 @@ int32_t bd_mark_web(In path, size_t n) {
     return rc;
 }
 
+const wchar_t *local_name(const wchar_t *base) {
+    static wchar_t name[96];
+    wchar_t home[1024];
+    DWORD n = GetEnvironmentVariableW(L"BLOODDROP_HOME", home, ARRAYSIZE(home));
+    if (!n || n >= ARRAYSIZE(home)) return base;
+    uint32_t hash = 2166136261u;
+    for (DWORD i = 0; i < n; i++) hash = (hash ^ home[i]) * 16777619u;
+    swprintf_s(name, ARRAYSIZE(name), L"%s.%08x", base, hash);
+    return name;
+}
+
+// Relance ce programme avec un argument par ligne. console : fenêtre visible, qui attend une touche à la fin.
+int32_t bd_spawn(In args, size_t n, uint32_t console) {
+    enum { CAP = 32767 };
+    wchar_t exe[MAX_PATH + 16], *list = widen(args, n), *line = malloc(CAP * sizeof *line), *next = NULL;
+    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    int32_t rc = -ERROR_INVALID_DATA;
+    if (!list || !line || !len || len >= MAX_PATH || wcslen(list) > CAP / 2) goto done;
+    if (console) {
+        wchar_t *name = wcsrchr(exe, L'\\');
+        if (name) wcscpy_s(name + 1, 16, L"blooddrop.exe");
+        swprintf_s(line, CAP, L"cmd.exe /c \"\"%s\"", exe);
+    } else swprintf_s(line, CAP, L"\"%s\"", exe);
+    for (wchar_t *a = wcstok_s(list, L"\n", &next); a; a = wcstok_s(NULL, L"\n", &next)) {
+        if (wcschr(a, L'"') || wcslen(line) + wcslen(a) + 16 > CAP) goto done;
+        wcscat_s(line, CAP, L" \"");
+        wcscat_s(line, CAP, a);
+        wcscat_s(line, CAP, L"\"");
+    }
+    if (console) wcscat_s(line, CAP, L" & pause\"");
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION p;
+    rc = 0;
+    if (!CreateProcessW(NULL, line, NULL, NULL, FALSE, console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW, NULL, NULL, &si, &p)) rc = last_error();
+    else {
+        AllowSetForegroundWindow(p.dwProcessId);
+        CloseHandle(p.hThread);
+        CloseHandle(p.hProcess);
+    }
+done:
+    free(list);
+    free(line);
+    return rc;
+}
+
+// Décalage de l'heure locale à cette date, en secondes. epoch : secondes depuis 1970.
+int32_t bd_local_offset(int64_t epoch) {
+    ULARGE_INTEGER t = {.QuadPart = (ULONGLONG)(epoch + 11644473600LL) * 10000000ULL}, u;
+    FILETIME f = {t.LowPart, t.HighPart};
+    SYSTEMTIME utc, local;
+    if (!FileTimeToSystemTime(&f, &utc) || !SystemTimeToTzSpecificLocalTime(NULL, &utc, &local) || !SystemTimeToFileTime(&local, &f)) return 0;
+    u.LowPart = f.dwLowDateTime;
+    u.HighPart = f.dwHighDateTime;
+    return (int32_t)(((int64_t)u.QuadPart - (int64_t)t.QuadPart) / 10000000);
+}
+
 // 1 : ce processus détient le verrou jusqu'à sa fin. 0 : un autre le détient.
 int32_t bd_single_instance(void) {
-    HANDLE m = CreateMutexW(NULL, FALSE, L"Local\\BloodDrop.Daemon");
+    HANDLE m = CreateMutexW(NULL, FALSE, local_name(L"Local\\BloodDrop.Daemon"));
     if (!m) return last_error();
     if (GetLastError() != ERROR_ALREADY_EXISTS) return 1;
     CloseHandle(m);
@@ -322,58 +374,86 @@ int32_t bd_toast(In app_id, size_t app_n, In xml, size_t xml_n) {
     return SUCCEEDED(hr) ? 0 : (int32_t)hr;
 }
 
-// ---------------------------------------------------------------- Tray
-// La fenêtre vit sur son propre fil : le menu répond même pendant un gros transfert.
-// Blood lit les commandes avec bd_tray_wait.
+// ---------------------------------------------- Interface : commun
 
-enum { CMD_NONE, CMD_CLIPBOARD, CMD_FILES, CMD_FOLDER, CMD_PAUSE, CMD_QUIT, CMD_SEEN };
-enum { WM_TRAY = WM_APP + 1, WM_TIP, WM_STOP, WM_BADGE };
+BOOL queue_open(Queue *q) {
+    InitializeCriticalSection(&q->lock);
+    return (q->wake = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL;
+}
 
-typedef struct Event { struct Event *next; int32_t code; wchar_t *text; } Event;
-
-static struct {
-    HANDLE thread, ready, wake;
-    HWND wnd;
-    CRITICAL_SECTION lock;
-    Event *first, *last;
-    volatile LONG paused, quit;
-    NOTIFYICONDATAW icon;
-    HICON plain; // icône sans pastille
-    UINT taskbar_created;
-} tray;
-
-static void tray_push(int32_t code, wchar_t *text) {
+void queue_push(Queue *q, int32_t code, wchar_t *text) {
     Event *e = calloc(1, sizeof *e);
     if (!e) { free(text); return; }
     e->code = code;
     e->text = text;
-    EnterCriticalSection(&tray.lock);
-    if (tray.last) tray.last->next = e; else tray.first = e;
-    tray.last = e;
-    LeaveCriticalSection(&tray.lock);
-    SetEvent(tray.wake);
+    EnterCriticalSection(&q->lock);
+    if (q->last) q->last->next = e; else q->first = e;
+    q->last = e;
+    LeaveCriticalSection(&q->lock);
+    SetEvent(q->wake);
 }
 
-static void tray_pick_files(HWND h) {
+// Attend un événement au plus timeout_ms. Rend son code, ou 0.
+int32_t queue_wait(Queue *q, uint32_t timeout_ms, uint8_t *out, size_t cap, uint32_t *len) {
+    *len = 0;
+    ULONGLONG end = GetTickCount64() + timeout_ms;
+    for (;;) {
+        EnterCriticalSection(&q->lock);
+        Event *e = q->first;
+        if (e && !(q->first = e->next)) q->last = NULL;
+        LeaveCriticalSection(&q->lock);
+        if (e) {
+            int32_t code = e->code;
+            if (e->text && narrow(e->text, out, cap, len)) { code = 0; *len = 0; }
+            free(e->text);
+            free(e);
+            return code;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= end || WaitForSingleObject(q->wake, (DWORD)(end - now)) != WAIT_OBJECT_0) return 0;
+    }
+}
+
+wchar_t *pick_files(HWND owner) {
     enum { CAP = 32768 };
-    wchar_t *buf = calloc(CAP, sizeof *buf);
-    if (!buf) return;
-    OPENFILENAMEW o = {.lStructSize = sizeof o, .hwndOwner = h, .lpstrFile = buf, .nMaxFile = CAP, .lpstrTitle = L"Envoyer avec Blood Drop",
+    wchar_t *buf = calloc(CAP, sizeof *buf), *out = NULL;
+    if (!buf) return NULL;
+    OPENFILENAMEW o = {.lStructSize = sizeof o, .hwndOwner = owner, .lpstrFile = buf, .nMaxFile = CAP, .lpstrTitle = L"Envoyer avec Blood Drop",
                        .Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_NOCHANGEDIR | OFN_HIDEREADONLY};
     if (GetOpenFileNameW(&o)) {
         // Un fichier : « chemin ». Plusieurs : « dossier\0nom\0nom\0\0 ».
-        const wchar_t *dir = buf, *name = buf + wcslen(buf) + 1;
-        if (!*name) tray_push(CMD_FILES, _wcsdup(buf));
-        for (; *name; name += wcslen(name) + 1) {
-            size_t n = wcslen(dir) + wcslen(name) + 2;
-            wchar_t *full = malloc(n * sizeof *full);
-            if (!full) break;
-            swprintf_s(full, n, dir[wcslen(dir) - 1] == L'\\' ? L"%s%s" : L"%s\\%s", dir, name);
-            tray_push(CMD_FILES, full);
+        const wchar_t *dir = buf, *first = buf + wcslen(buf) + 1;
+        size_t total = 1, slash = dir[wcslen(dir) - 1] != L'\\';
+        for (const wchar_t *f = first; *f; f += wcslen(f) + 1) total += wcslen(dir) + wcslen(f) + 2;
+        if (!*first) out = _wcsdup(buf);
+        else if ((out = calloc(total, sizeof *out))) {
+            wchar_t *p = out;
+            for (const wchar_t *f = first; *f; f += wcslen(f) + 1)
+                p += swprintf_s(p, total - (size_t)(p - out), L"%s%s%s%s", p == out ? L"" : L"\n", dir, slash ? L"\\" : L"", f);
         }
     }
     free(buf);
+    return out;
 }
+
+// ---------------------------------------------------------------- Tray
+// La fenêtre vit sur son propre fil : le menu répond même pendant un gros transfert.
+// Blood lit les commandes avec bd_tray_wait.
+
+enum { CMD_NONE, CMD_CLIPBOARD, CMD_FILES, CMD_FOLDER, CMD_PAUSE, CMD_QUIT, CMD_SEEN, CMD_CHECK, CMD_WINDOW };
+
+static struct {
+    HANDLE thread, ready;
+    HWND wnd;
+    Queue queue;
+    volatile LONG paused, quit;
+    NOTIFYICONDATAW icon;
+    HICON plain; // icône sans pastille
+    UINT taskbar_created;
+    ULONGLONG flyout_gone;
+} tray;
+
+static void tray_push(int32_t code, wchar_t *text) { queue_push(&tray.queue, code, text); }
 
 // Copie de l'icône avec le nombre de non-lus dans une pastille, en bas à droite. NULL en cas d'échec.
 static HICON badge_icon(HICON base, int count, int s) {
@@ -432,11 +512,25 @@ static void tray_show_badge(int count) {
     if (old != tray.plain) DestroyIcon(old);
 }
 
-static void tray_menu(HWND h) {
-    // Ouvrir le menu vaut lecture.
+// Ouvrir la fenêtre ou le menu vaut lecture.
+static void tray_seen(void) {
     tray_show_badge(0);
     tray_push(CMD_SEEN, NULL);
+}
+
+static void tray_window(void) {
+    // Ce même clic vient de fermer la fenêtre : ne pas la rouvrir.
+    if (GetTickCount64() - tray.flyout_gone < 500) return;
+    tray_seen();
+    bd_spawn((In)"window", 6, 0);
+}
+
+static void tray_menu(HWND h) {
+    tray_seen();
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, CMD_WINDOW, L"Ouvrir Blood Drop");
+    SetMenuDefaultItem(m, CMD_WINDOW, FALSE);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, CMD_CLIPBOARD, L"Envoyer le presse-papiers");
     AppendMenuW(m, MF_STRING, CMD_FILES, L"Envoyer un fichier…");
     AppendMenuW(m, MF_STRING, CMD_FOLDER, L"Ouvrir le dossier de réception");
@@ -449,9 +543,15 @@ static void tray_menu(HWND h) {
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, h, NULL);
     PostMessageW(h, WM_NULL, 0, 0);
     DestroyMenu(m);
-    if (cmd == CMD_FILES) tray_pick_files(h);
-    else if (cmd) {
-        if (cmd == CMD_PAUSE) InterlockedXor(&tray.paused, 1);
+    if (cmd == CMD_WINDOW) tray_window();
+    else if (cmd == CMD_FILES) {
+        wchar_t *files = pick_files(h);
+        if (files) tray_push(CMD_FILES, files);
+    } else if (cmd) {
+        if (cmd == CMD_PAUSE) {
+            InterlockedXor(&tray.paused, 1);
+            SetPropW(h, L"paused", (HANDLE)(INT_PTR)tray.paused);
+        }
         if (cmd == CMD_QUIT) InterlockedExchange(&tray.quit, 1);
         tray_push(cmd, NULL);
     }
@@ -461,8 +561,11 @@ static LRESULT CALLBACK tray_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == tray.taskbar_created && m) { Shell_NotifyIconW(NIM_ADD, &tray.icon); return 0; } // Explorateur relancé
     switch (m) {
     case WM_TRAY:
-        if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP) tray_menu(h);
+        if (LOWORD(l) == WM_RBUTTONUP) tray_menu(h);
+        if (LOWORD(l) == WM_LBUTTONUP) tray_window();
         return 0;
+    case WM_CHECK: tray_push(CMD_CHECK, NULL); return 0;
+    case WM_FLYOUT_GONE: tray.flyout_gone = GetTickCount64(); return 0;
     case WM_TIP: {
         wchar_t *tip = (wchar_t *)l;
         wcsncpy_s(tray.icon.szTip, ARRAYSIZE(tray.icon.szTip), tip, _TRUNCATE);
@@ -473,7 +576,12 @@ static LRESULT CALLBACK tray_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_BADGE: tray_show_badge((int)w); return 0;
     case WM_STOP: DestroyWindow(h); return 0;
     case WM_QUERYENDSESSION: InterlockedExchange(&tray.quit, 1); tray_push(CMD_QUIT, NULL); return TRUE;
-    case WM_DESTROY: Shell_NotifyIconW(NIM_DELETE, &tray.icon); PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+        Shell_NotifyIconW(NIM_DELETE, &tray.icon);
+        RemovePropW(h, L"paused");
+        RemovePropW(h, L"state");
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -495,7 +603,7 @@ static HICON tray_icon(void) {
 static DWORD WINAPI tray_main(LPVOID unused) {
     (void)unused;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    WNDCLASSEXW k = {.cbSize = sizeof k, .lpfnWndProc = tray_proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BloodDropTray"};
+    WNDCLASSEXW k = {.cbSize = sizeof k, .lpfnWndProc = tray_proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = local_name(TRAY_CLASS)};
     RegisterClassExW(&k);
     tray.taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     tray.wnd = CreateWindowExW(0, k.lpszClassName, L"Blood Drop", 0, 0, 0, 0, 0, NULL, NULL, k.hInstance, NULL);
@@ -512,33 +620,18 @@ static DWORD WINAPI tray_main(LPVOID unused) {
 }
 
 int32_t bd_tray_start(void) {
-    InitializeCriticalSection(&tray.lock);
-    tray.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     tray.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!tray.wake || !tray.ready || !(tray.thread = CreateThread(NULL, 0, tray_main, NULL, 0, NULL))) return last_error();
+    if (!queue_open(&tray.queue) || !tray.ready || !(tray.thread = CreateThread(NULL, 0, tray_main, NULL, 0, NULL))) return last_error();
     WaitForSingleObject(tray.ready, INFINITE);
     return tray.wnd ? 0 : -1;
 }
 
-// Attend une commande au plus timeout_ms. Rend son code, ou 0. Le texte est un chemin pour CMD_FILES.
-int32_t bd_tray_wait(uint32_t timeout_ms, uint8_t *out, size_t cap, uint32_t *len) {
-    *len = 0;
-    ULONGLONG end = GetTickCount64() + timeout_ms;
-    for (;;) {
-        EnterCriticalSection(&tray.lock);
-        Event *e = tray.first;
-        if (e && !(tray.first = e->next)) tray.last = NULL;
-        LeaveCriticalSection(&tray.lock);
-        if (e) {
-            int32_t code = e->code;
-            if (e->text && narrow(e->text, out, cap, len)) code = CMD_NONE;
-            free(e->text);
-            free(e);
-            return code;
-        }
-        ULONGLONG now = GetTickCount64();
-        if (now >= end || WaitForSingleObject(tray.wake, (DWORD)(end - now)) != WAIT_OBJECT_0) return CMD_NONE;
-    }
+// Le texte donne un chemin par ligne pour CMD_FILES.
+int32_t bd_tray_wait(uint32_t timeout_ms, uint8_t *out, size_t cap, uint32_t *len) { return queue_wait(&tray.queue, timeout_ms, out, cap, len); }
+
+// État lu par la fenêtre, qui est un autre processus. checks change à chaque relève.
+int32_t bd_tray_state(uint32_t health, uint32_t checks) {
+    return tray.wnd && SetPropW(tray.wnd, L"state", (HANDLE)(UINT_PTR)((checks & 0xFFFFFF) << 2 | (health + 1))) ? 0 : -1;
 }
 
 int32_t bd_tray_paused(void) { return tray.paused; }

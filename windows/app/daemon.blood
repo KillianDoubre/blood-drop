@@ -8,6 +8,8 @@ const CMD_PAUSE: i32 = 4
 const CMD_QUIT: i32 = 5
 /// Le menu de l'icône vient d'être ouvert.
 const CMD_SEEN: i32 = 6
+/// « Actualiser », depuis la fenêtre ou après une connexion.
+const CMD_CHECK: i32 = 7
 
 @derive(Copy, Eq, Show)
 pub enum Health { Good, Offline, SignedOut }
@@ -32,6 +34,10 @@ pub fn run_daemon(h: Home) -> bool
     let failures: u64 = 0
     let due = now_s()
     let clean_due = now_s() + 60
+    let checks: u32 = 0
+    let send_due: i64 = 0
+    let send_failures: u64 = 0
+    let text = Vec.filled<u8>(262_144, 0)
     h.log("démarrage")
     while Shim.tray_quitting() == 0 {
         let c = h.config()
@@ -42,7 +48,6 @@ pub fn run_daemon(h: Home) -> bool
             tip(if Shim.tray_paused() != 0 { .None } else { .Some(health) }, shown)
         }
         let wait_ms = std.num.clamp((due - now_s()) * 1000, 0, 60_000).to_u32()
-        let text = Vec.filled<u8>(65_536, 0)
         let n: u32 = 0
         let cmd = Shim.tray_wait(wait_ms, mut text, mut n)
         if cmd == CMD_QUIT { break }
@@ -55,6 +60,10 @@ pub fn run_daemon(h: Home) -> bool
             due = now_s()
             continue
         }
+        if cmd == CMD_CHECK {
+            due = now_s()
+            send_due = 0
+        }
         if cmd == CMD_FOLDER {
             open_inbox(c) ?? ()
             continue
@@ -65,12 +74,21 @@ pub fn run_daemon(h: Home) -> bool
                 notify(plain_toast("Blood Drop n'est pas connecté", "Lancez « blooddrop auth » dans un terminal."))
                 continue
             }
-            let what = if cmd == CMD_FILES { Clip.Files([std.text.from_utf8_lossy(text[0..n.to_u64()])]) } else { read_clipboard() ?? .Empty }
+            let what = if cmd == CMD_FILES { Clip.Files(std.text.from_utf8_lossy(text[0..n.to_u64()]).lines()) } else { read_clipboard() ?? .Empty }
             let s = std.mem.replace(mut session, .None) ?? continue
             notify(send_report(h, mut s, what))
             h.sync_session(mut s)
             session = .Some(s)
             continue
+        }
+        // Même en pause : seule la réception s'arrête.
+        if session is .Some(_) && now_s() >= send_due {
+            let s = std.mem.replace(mut session, .None) ?? continue
+            let sent = try send_waiting(h, mut s)
+            send_failures = if sent is .Ok(_) { 0 } else { send_failures + 1 }
+            send_due = if send_failures == 0 { 0 } else { now_s() + next_wait(c.poll_seconds, send_failures).to_i64() }
+            h.sync_session(mut s)
+            session = .Some(s)
         }
         if now_s() < due { continue }
         if Shim.tray_paused() != 0 {
@@ -99,6 +117,8 @@ pub fn run_daemon(h: Home) -> bool
             // Après « blooddrop auth », la nouvelle session est relue sur le disque.
             session = if now_health == .SignedOut { .None } else { .Some(s) }
         }
+        checks += 1
+        let _ = Shim.tray_state(match now_health { .Good => 0, .Offline => 1, .SignedOut => 2 }, checks % 1_000_000)
         failures = if now_health == .Good { 0 } else { failures + 1 }
         if now_health != health {
             health = now_health

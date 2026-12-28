@@ -12,7 +12,8 @@ Copy-Item "$dist\*" $app -Force
 $client = "$PSScriptRoot\secrets\oauth_client.json"
 $data = "$env:LOCALAPPDATA\BloodDrop"
 New-Item $data -ItemType Directory -Force | Out-Null
-if (Test-Path $client) { Copy-Item $client "$data\oauth_client.json" -Force }
+# Déjà relié : la session chiffrée suffit, pas de copie en clair.
+if ((Test-Path $client) -and -not (Test-Path "$data\session.dpapi")) { Copy-Item $client "$data\oauth_client.json" -Force }
 
 # Clé, puis valeurs. L'API .NET évite que PowerShell prenne « * » pour un joker.
 function Set-Key([string]$path, [hashtable]$values) {

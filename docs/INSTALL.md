@@ -34,6 +34,15 @@ The installer adds the icon near the clock, the "Envoyer via Blood Drop" (Send v
 
 ### Usage
 
+**Click the icon** near the clock to open the window: latest items, a field to send a text or a link, and **+** to send files. Right-click it for the menu.
+
+- What you send shows up at once as **En attente d'envoi** (waiting), then **Envoyé au téléphone** (sent). It leaves by itself once the connection is back, even with the window closed. After a definitive failure, click the item to try again.
+- Items are sorted by the date and time they were sent, newest first.
+- Click an item to copy the text, open the link or open the file.
+- Drag an item to the right (or swipe with two fingers on a touchpad) to reveal the trash button, or select it and press Delete.
+- The trash button at the top clears the whole history, after confirmation.
+- Enter sends, Shift + Enter adds a line, F5 refreshes, Esc closes. Clicking elsewhere also closes the window, unless you are writing something.
+
 | Action | How |
 |---|---|
 | Send a file | Right-click, or the icon's menu, or `blooddrop send photo.jpg` |
@@ -42,7 +51,7 @@ The installer adds the icon near the clock, the "Envoyer via Blood Drop" (Send v
 | See the latest items | `blooddrop history` (•: unread) |
 | Check notifications | `blooddrop test-toast` |
 
-The blue badge on the icon counts received items you have not read. Opening the menu resets it; acting on a notification removes the matching item.
+The blue badge on the icon counts received items you have not read. Opening the window or the menu resets it; acting on a notification removes the matching item.
 
 Files arrive in `Downloads\Blood Drop`. Received programs never open from the notification: it only shows where they are.
 
@@ -98,7 +107,11 @@ cd android; .\gradlew.bat assembleRelease
 
 To send: **Share**, then **Blood Drop**, from any app. Sending continues with the app closed and resumes after a connection loss.
 
-To receive: the app checks every 10 seconds while open, otherwise about every 15 minutes, the minimum Android allows. Tapping a text copies it, tapping a link opens it, tapping a file downloads it and then opens it.
+To receive: the app checks every 10 seconds while open, or right away when you pull the list down, otherwise about every 15 minutes, the minimum Android allows. Tapping a text copies it, tapping a link opens it, tapping a file downloads it and then opens it.
+
+To delete: swipe an item to the right and tap the trash button. The trash button at the top clears the whole history, after confirmation.
+
+Deleting only affects the history of the device you are using. Downloaded files, the other device and the copies on Google Drive are left untouched. Deleting an item still waiting to be sent cancels it. On the PC, clearing everything keeps the items still waiting.
 
 ### Known limitations
 

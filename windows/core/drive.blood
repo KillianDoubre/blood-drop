@@ -414,37 +414,31 @@ fn send_large(mut s: Session, p: Parcel, fd: std.os.Fd, size: u64) needs { Http,
     }
 }
 
-/// Envoie un texte ou un lien. Rend la note envoyée.
-pub fn Session.send_note(mut s: Session, content: str) -> Note needs { Http, std.sys.Clock, std.sys.Random } fails { Fault, std.os.Errno } {
-    let kind = classify(content)
-    let body = if kind == .Url { content.trim() } else { content.clone() }
-    let note = Note { id: new_id()?, kind, content: body, source: Side.Windows.text(), created_at: stamp_of(std.sys.Clock.wall()) }
-    let p = Parcel { id: note.id.clone(), name: note_name(note.created_at, note.id), mime: "application/json", kind }
+/// Envoie un texte ou un lien. L'id vient de l'appelant : un nouvel essai garde le même.
+pub fn Session.send_note(mut s: Session, note: Note) needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let p = Parcel { id: note.id.clone(), name: note_name(note.created_at, note.id), mime: "application/json", kind: note.kind }
     send_small(mut s, p, note.encode())?
-    note
 }
 
 /// Envoie un texte trop long pour une note, sous forme de fichier.
-pub fn Session.send_text_file(mut s: Session, name: str, content: str) -> str needs { Http, std.sys.Clock, std.sys.Random } fails { Fault, std.os.Errno } {
-    let p = Parcel { id: new_id()?, name: name.clone(), mime: "text/plain", kind: .File }
+pub fn Session.send_text_file(mut s: Session, id: str, name: str, content: str) needs { Http, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let p = Parcel { id: id.clone(), name: name.clone(), mime: "text/plain", kind: .File }
     send_small(mut s, p, content)?
-    p.id
 }
 
-/// Envoie un fichier tel quel. Rend l'identifiant du drop.
-pub fn Session.send_file(mut s: Session, path: str, name: str) -> str
+/// Envoie un fichier tel quel.
+pub fn Session.send_file(mut s: Session, id: str, path: str, name: str)
     needs { Http, std.sys.Clock, std.sys.Random, std.sys.Fs }
-    fails { Fault, std.os.Errno, std.sys.IoError } {
+    fails { Fault, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
-    let p = Parcel { id: new_id()?, name: name.clone(), mime: mime_of(name), kind: .File }
+    let p = Parcel { id: id.clone(), name: name.clone(), mime: mime_of(name), kind: .File }
     if size <= SMALL {
         send_small(mut s, p, std.sys.Fs.read_exact_at(fd, 0, size)?)?
     } else {
         send_large(mut s, p, fd, size)?
     }
-    p.id
 }
 
 // ----------------------------------------------------------- Réception

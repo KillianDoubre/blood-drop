@@ -30,6 +30,7 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import java.io.File
 import java.io.IOException
+import java.time.DateTimeException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
@@ -47,6 +48,17 @@ object Work {
 
     fun send(c: Context, id: String) = enqueue(c, SendWorker::class.java, "send-$id", id)
     fun download(c: Context, id: String) = enqueue(c, DownloadWorker::class.java, "get-$id", id)
+
+    /** Retire de l'historique du téléphone. Un envoi en attente est annulé ; un fichier déjà téléchargé reste. */
+    fun delete(c: Context, drops: List<Drop>) {
+        val manager = WorkManager.getInstance(c)
+        for (d in drops) {
+            if (d.state == State.WAITING) manager.cancelUniqueWork("send-${d.id}")
+            if (d.state == State.LOADING) manager.cancelUniqueWork("get-${d.id}")
+        }
+        c.app.store.delete(drops.map { it.id })
+        for (d in drops) if (d.sent && d.kind == Kind.FILE && d.path.isNotEmpty()) File(d.path).delete()
+    }
 
     private fun enqueue(c: Context, worker: Class<out ListenableWorker>, name: String, id: String) {
         val request = OneTimeWorkRequest.Builder(worker).setConstraints(online).setInputData(Data.Builder().putString("id", id).build())
@@ -115,12 +127,14 @@ class SendWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
                 app.drive.sendNote(Note(d.id, d.kind, d.content, Protocol.ME, Protocol.stamp(Instant.ofEpochMilli(d.at))))
             }
         } catch (e: Exception) {
+            if (app.store.get(d.id) == null) return Result.success() // supprimé entre-temps
             if (isStopped || mayRetry(e)) return Result.retry()
             val why = (e as? DriveError)?.message ?: "Fichier illisible."
             app.store.update(d.id, State.FAILED, why)
             Notices.show(app, d.id, Notices.RECEIVED, "Envoi au PC impossible", why)
             return Result.failure()
         }
+        if (app.store.get(d.id) == null) return Result.success()
         app.store.update(d.id, State.DONE)
         Notices.show(app, d.id, Notices.SENT, "Envoyé au PC", d.name.ifEmpty { d.content })
         return Result.success()
@@ -182,13 +196,15 @@ object Inbox {
         for (f in app.drive.inbox(Protocol.PC)) {
             if (f.version != Protocol.VERSION || f.kind == null || !Protocol.isUuid(f.id)) continue
             if (!app.store.has(f.id)) {
+                // Heure d'envoi donnée par le PC, jamais dans le futur : la liste est triée par date.
+                fun sentAt(stamp: String) = try { minOf(Instant.parse(stamp).toEpochMilli(), System.currentTimeMillis()) } catch (_: DateTimeException) { System.currentTimeMillis() }
                 val d = if (f.kind == Kind.FILE) {
-                    Drop(f.id, false, Kind.FILE, State.REMOTE, name = Protocol.safeName(f.name), size = f.size, sha = f.sha256, fileId = f.fileId)
+                    Drop(f.id, false, Kind.FILE, State.REMOTE, name = Protocol.safeName(f.name), size = f.size, sha = f.sha256, fileId = f.fileId, at = sentAt(f.created))
                 } else {
                     val note = try { app.drive.readNote(f) } catch (e: DriveError) {
                         if (e.why == DriveError.Why.GARBLED || e.why == DriveError.Why.MISSING) continue else throw e
                     }
-                    Drop(f.id, false, note.kind, State.DONE, content = note.content)
+                    Drop(f.id, false, note.kind, State.DONE, content = note.content, at = sentAt(note.createdAt))
                 }
                 app.store.add(d)
                 val title = when (d.kind) { Kind.TEXT -> "Texte reçu du PC"; Kind.URL -> "Lien reçu du PC"; Kind.FILE -> "Fichier envoyé par le PC" }

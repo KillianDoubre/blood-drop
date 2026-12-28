@@ -54,6 +54,12 @@ pub fn receive_all(h: Home, c: Config, mut s: Session, mut bad: Setbacks) -> u64
     count
 }
 
+/// Heure d'envoi donnée par l'autre appareil, jamais dans le futur. À défaut, maintenant.
+fn sent_at(stamp: str) -> i64 needs { std.sys.Clock } {
+    let t = std.time.parse_rfc3339(stamp) catch { _ => return now_s() }
+    std.num.clamp(t.ns / 1_000_000_000, 0, now_s())
+}
+
 @derive(Eq, Show)
 pub enum Trouble { Drive(Fault), Disk(str), Database(str) }
 
@@ -67,17 +73,17 @@ fn receive_one(h: Home, c: Config, mut s: Session, f: Remote) -> bool
     fails { Trouble } {
     try {
         let db = h.file("history.db")
-        if recall(db, f.id)? is .Some(_) {
+        if known(db, f.id)? {
             s.mark_received(f.file_id)?
             return false
         }
         let entry = if f.kind == .Some(Kind.File) {
             let path = s.fetch_file(f, inbox_dir(c)?)?
             let _ = Shim.mark_web(path)
-            Entry { id: f.id.clone(), sent: false, kind: .File, path, at: now_s() }
+            Entry { id: f.id.clone(), sent: false, kind: .File, path, at: sent_at(f.created) }
         } else {
             let note = s.read_note(f)?
-            Entry { id: f.id.clone(), sent: false, kind: note.kind, content: note.content, at: now_s() }
+            Entry { id: f.id.clone(), sent: false, kind: note.kind, content: note.content, at: sent_at(note.created_at) }
         }
         remember(db, entry)?
         let copied = c.auto_copy && entry.kind == .Text && Shim.clip_set(entry.content) == 0

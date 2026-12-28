@@ -31,7 +31,7 @@ const login = async () => {
   return { ...r, page: await opened }
 }
 const fromPhone = (type, body, { name = 'x.json', id = randomUUID(), props = {}, sha } = {}) => {
-  const raw = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify({ id, type, content: body, source: 'android', created_at: '2026-12-28T10:00:00.000Z' }))
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify({ id, type, content: body, source: 'android', created_at: new Date().toISOString() }))
   const fid = drive.add({ name, mimeType: 'x/y', appProperties: { app: 'blooddrop', v: '1', id, source: 'android', type, consumed: 'false', ...props } }, raw)
   if (sha) drive.files.get(fid).sha = sha
   return fid
@@ -197,9 +197,96 @@ test('daemon : réception, connexion perdue puis rétablie, arrêt propre', asyn
   assert.equal(await tray('menu'), 0)
   await new Promise(ok => setTimeout(ok, 1000))
   assert.doesNotMatch((await run(['history'])).out, /•/, 'ouvrir le menu marque tout comme lu')
+  // Clic gauche : la fenêtre s'ouvre, dans un autre processus.
+  fromPhone('text', 'Vu dans la fenêtre')
+  await until('réception', () => [...drive.files.values()].every(f => f.meta.appProperties?.consumed !== 'false'))
+  assert.equal(await tray('open'), 0)
+  const child = await new Promise(ok => {
+    const q = spawn('powershell', ['-NoProfile', '-Command', `Start-Sleep 1; (Get-CimInstance Win32_Process -Filter "ParentProcessId=${p.pid} and Name='blooddropw.exe'").ProcessId`])
+    let out = ''
+    q.stdout.on('data', d => { out += d })
+    q.on('close', () => ok(Number(out)))
+  })
+  assert.ok(child, 'fenêtre lancée')
+  if (process.env.BLOODDROP_SHOTS) await ps('window.ps1', child, 'shot', join(process.env.BLOODDROP_SHOTS, 'tray.png'))
+  assert.doesNotMatch((await run(['history'])).out, /•/)
+  await ps('window.ps1', child, 'key', 0x1B)
   assert.equal(await tray('quit'), 0)
   assert.equal(await ended, 0)
   assert.match(log(), /arrêt/)
+})
+
+const ps = (file, ...args) => new Promise(ok => spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, file), ...args.map(String)]).on('close', ok))
+const history = async () => (await run(['history'])).out
+// Ouvre une vraie fenêtre quelques secondes. BLOODDROP_SHOTS=dossier garde des captures.
+test('fenêtre : affichage, envoi, suppressions', async t => {
+  const env = { ...process.env, BLOODDROP_HOME: home, BLOODDROP_TEST_ENDPOINT: drive.url }
+  const first = fromPhone('url', 'https://example.com/une/adresse/plutot/longue/pour/voir/comment/elle/passe/a/la/ligne?x=1')
+  fromPhone('file', randomBytes(2000), { name: 'Photo de vacances.jpg' })
+  await run(['receive'])
+  await run(['send', 'Un texte envoyé depuis le PC'])
+  const last = fromPhone('text', 'Bonjour 🩸 du téléphone\nsur deux lignes')
+  await run(['receive'])
+  assert.equal((await history()).match(/•/g)?.length, 3)
+  const daemon = spawn(exe.replace('.exe', 'w.exe'), ['daemon'], { env, stdio: 'ignore' })
+  const p = spawn(exe.replace('.exe', 'w.exe'), ['window'], { env, stdio: 'ignore' })
+  const ended = new Promise(ok => p.on('close', ok))
+  t.after(() => { p.kill(); daemon.kill() })
+  const until = async (what, f) => {
+    for (const end = Date.now() + 25_000; Date.now() < end; await new Promise(ok => setTimeout(ok, 200))) if (await f()) return
+    assert.fail('délai dépassé : ' + what)
+  }
+  const sent = text => drops().filter(f => f.meta.mimeType === 'application/json' && JSON.parse(f.body).content === text).length
+  const win = async (...a) => { assert.equal(await ps('window.ps1', p.pid, ...a), 0, a.join(' ')); await new Promise(ok => setTimeout(ok, 900)) }
+  const shot = async name => { if (process.env.BLOODDROP_SHOTS) await win('shot', join(process.env.BLOODDROP_SHOTS, name + '.png')) }
+  // Un brouillon empêche la fermeture automatique quand le test perd le premier plan.
+  await win('type', 'Écrit dans la fenêtre')
+  assert.doesNotMatch(await history(), /•/, 'ouvrir la fenêtre marque tout comme lu')
+  await shot('liste')
+  await win('drag', 150, 100, 260)
+  await shot('glisse')
+  assert.match(await history(), /Bonjour/, 'glisser ne supprime pas')
+  await win('click', 30, 100)
+  assert.doesNotMatch(await history(), /Bonjour/)
+  drive.files.get(last).meta.appProperties.consumed = 'false'
+  await until('drop marqué de nouveau', () => consumed(last) === 'true')
+  assert.doesNotMatch(await history(), /Bonjour/, 'un élément supprimé ne revient pas')
+  await win('drag', 150, 100, 170)
+  await win('click', 30, 100)
+  assert.match(await history(), /envoyé depuis le PC/, 'un petit glissement ne découvre pas la poubelle')
+  await win('click', 305, 34)
+  await shot('question')
+  await win('key', 0x1B)
+  assert.match(await history(), /example\.com/, 'annuler garde tout')
+  await win('click', 305, 34)
+  await win('click', 280, 340)
+  assert.match(await history(), /Aucun élément/)
+  assert.ok(existsSync(join(inbox, 'Photo de vacances.jpg')), 'les fichiers reçus restent')
+  assert.equal(consumed(first), 'true')
+  await shot('vide')
+  // Affiché tout de suite, envoyé dès que Drive répond, une seule fois.
+  drive.faults.push({ match: /upload/, status: 503, times: 2 })
+  await win('click', 350, 545, 'brouillon')
+  assert.match(await history(), /en attente  Écrit dans la fenêtre/)
+  assert.equal(sent('Écrit dans la fenêtre'), 0)
+  await shot('attente')
+  await until('envoi', () => sent('Écrit dans la fenêtre') === 1)
+  // Lien collé sur deux lignes, puis Drive plein, puis nouvel essai en cliquant.
+  const link = 'https://github.com/utilisateur-exemple/blood-drop'
+  await win('paste', link)
+  await shot('lien')
+  drive.faults.push({ match: /upload/, status: 403, reason: 'storageQuotaExceeded', times: 1 })
+  await win('click', 350, 545, 'brouillon')
+  await new Promise(ok => setTimeout(ok, 1500))
+  assert.equal(sent(link), 0)
+  await shot('echec')
+  await win('click', 150, 100)
+  await until('nouvel essai', () => sent(link) === 1)
+  await win('type', 'fin')
+  await shot('envoye')
+  await win('type', 'x')
+  await win('key', 0x1B)
+  assert.equal(await ended, 0)
 })
 
 test('reconnexion sans le fichier client', async () => {

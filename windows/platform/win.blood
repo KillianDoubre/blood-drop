@@ -21,7 +21,20 @@ pub extern service Shim {
     fn tray_quitting() -> i32 = "bd_tray_quitting";
     fn tray_tip(text: [u8]) -> i32 = "bd_tray_tip";
     fn tray_badge(count: u32) -> i32 = "bd_tray_badge";
+    fn tray_state(health: u32, checks: u32) -> i32 = "bd_tray_state";
     fn tray_stop() -> i32 = "bd_tray_stop";
+    fn spawn(args: [u8], console: u32) -> i32 = "bd_spawn";
+    fn local_offset(epoch: i64) -> i32 = "bd_local_offset";
+    fn win_open() -> i32 = "bd_win_open";
+    fn win_is_open() -> i32 = "bd_win_is_open";
+    fn win_show() -> i32 = "bd_win_show";
+    fn win_wait(timeout_ms: u32, mut out: [u8], mut len: u32) -> i32 = "bd_win_wait";
+    fn win_rows(text: [u8]) -> i32 = "bd_win_rows";
+    fn win_status(text: [u8]) -> i32 = "bd_win_status";
+    fn win_draft(text: [u8]) -> i32 = "bd_win_draft";
+    fn win_sign(on: u32) -> i32 = "bd_win_sign";
+    fn daemon_state() -> i32 = "bd_daemon_state";
+    fn daemon_check() -> i32 = "bd_daemon_check";
 }
 
 /// Client HTTP de Windows (TLS du système, proxy du système).
