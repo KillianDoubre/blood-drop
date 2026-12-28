@@ -70,3 +70,7 @@ cd android; .\gradlew.bat testDebugUnitTest "-PfakeDrive=http://127.0.0.1:8123"
 ```
 
 This last command makes the Android app talk to the real `blooddrop.exe` through the fake Drive.
+
+## License
+
+[MIT](LICENSE)
